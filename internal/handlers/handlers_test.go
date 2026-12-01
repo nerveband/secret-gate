@@ -22,7 +22,7 @@ type fakeTelegram struct {
 	edits        int
 	blocked      int
 	blockedText  string
-	sentWindow   time.Duration
+	sentWindows  models.WindowTTLs
 	answers      []string
 	autoWrites   []writegrant.Match
 	windowEdits  int
@@ -32,9 +32,9 @@ type fakeTelegram struct {
 	failAudit    bool
 }
 
-func (f *fakeTelegram) SendApprovalRequest(_ *models.ApprovalRequest, _ string, window time.Duration) (int, error) {
+func (f *fakeTelegram) SendApprovalRequest(_ *models.ApprovalRequest, _ string, ttls models.WindowTTLs) (int, error) {
 	f.sends++
-	f.sentWindow = window
+	f.sentWindows = ttls
 	return 123, nil
 }
 
@@ -42,7 +42,7 @@ func (f *fakeTelegram) SendAutoApprovedNotification(*models.ApprovalRequest, str
 	return nil
 }
 
-func (f *fakeTelegram) UpdateApprovalRequest(int, *models.ApprovalRequest, time.Duration) error {
+func (f *fakeTelegram) UpdateApprovalRequest(int, *models.ApprovalRequest, models.WindowTTLs) error {
 	f.edits++
 	return nil
 }

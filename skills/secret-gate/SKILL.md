@@ -105,14 +105,16 @@ taps down:
 - An update to an item you just wrote (for example recovery codes added to
   a new 2FA item) is approved automatically for 15 minutes, from the same
   machine and agent only. Other updates still need a tap.
-- If the approver tapped `Approve + writes`, new items you create in the
-  same vault during that window are approved automatically and audited in
-  Telegram. Do not rely on it: it can be revoked at any time.
+- If the approver tapped `Allow writes for 30 min` or `Allow reads + writes for 30 min`,
+  new items you create in the same vault during that 30-minute window are approved
+  automatically and audited in Telegram. Updates to existing items still need a tap.
+  Do not rely on a window: it expires server-side and can be revoked at any time.
 
-The owner may open a read window ahead of time from their phone. Reads of
-items in the window's vault are then approved at once and audited, but their
-values are process-only (use `exec`, `ssh`, `otp exec`, or `browser fill`;
-`--reveal` is refused) and the window can end or be closed at any moment.
+The owner may open a 30-minute reads, writes, or reads + writes window ahead of time
+from their phone. Covered reads in the window's vault are approved at once and audited,
+with values marked process-only (use `exec`, `ssh`, `otp exec`, or `browser fill`;
+`--reveal` is refused). Covered new-item writes are approved at once and audited
+(never overwriting existing items). Any window can end or be closed at any moment.
 You cannot open, extend, or renew a window, and there is no command for it;
 if a request is not covered it simply waits for a tap as before. Never ask
 the owner to put Secret Gate's own credentials in reach of a window.

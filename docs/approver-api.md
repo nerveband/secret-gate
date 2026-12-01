@@ -82,7 +82,8 @@ Opens a Server-Sent Events stream (`Content-Type: text/event-stream`).
   ],
   "options": [
     { "id": "approve", "label": "Approve", "style": "primary" },
-    { "id": "approve_writes", "label": "Approve + 15m", "style": "secondary" },
+    { "id": "approve_writes", "label": "Allow writes for 30 min", "style": "secondary" },
+    { "id": "approve_read_write", "label": "Allow reads + writes for 30 min", "style": "secondary" },
     { "id": "deny", "label": "Deny", "style": "destructive" }
   ],
   "requested_at": "2026-10-27T17:20:00Z",
@@ -111,19 +112,20 @@ Request body:
 
 Valid `action` values (matching `approval.options[].id`):
 - `"approve"`: Approve this single request.
-- `"approve_window"`: Approve this read request and open the read auto-approval window (`AUTO_APPROVE_TTL`). Rejected with `400 unknown_option` on writes, and while tap windows are off (`/set tap_windows off`). The window never covers Secret Gate's own credentials, passkeys, or attachments.
-- `"approve_writes"`: Approve this write request and open a scoped write window (`WRITE_WINDOW_TTL`) for new items from the same machine, IP, Paseo agent ID, and vault. Rejected while tap windows are off.
+- `"approve_window"`: Approve this read request and open the read auto-approval window (`AUTO_APPROVE_TTL`, default `30m`). Rejected with `400 unknown_option` on writes, on sensitive card requests, and while tap windows are off (`/set tap_windows off`). The window never covers Secret Gate's own credentials, passkeys, or attachments.
+- `"approve_writes"`: Approve this request and open a scoped write-only window (`WRITE_WINDOW_TTL`, default `30m`) for new items from the same machine, IP, Paseo agent ID, and vault (never covers reads or updates to existing items). Rejected on sensitive requests, when `WRITE_WINDOW_TTL=0`, or while tap windows are off.
+- `"approve_read_write"`: Approve this request and open both a read window and a scoped write window for `min(AUTO_APPROVE_TTL, WRITE_WINDOW_TTL)` (default `30m`). Both share one window ID so revoking the window closes both reads and writes together. Rejected on sensitive requests, when either TTL is `0`, or while tap windows are off.
 - `"deny"`: Deny the request and scrub any pending write values from memory.
 
 Responses:
-- `200 OK`: `{ "ok": true, "message": "Approved", "approval": ApprovalView }` (if `action` was `"approve_writes"`, `approval.write_window_id` holds the new window ID).
+- `200 OK`: `{ "ok": true, "message": "Approved", "approval": ApprovalView }` (when a window action was chosen, `approval.write_window_id` holds the new window ID, `approval.window_expires_at` holds its RFC 3339 expiry timestamp, and `approval.window_scope` is `"reads"`, `"writes"`, or `"reads_writes"`).
 - `409 Conflict` (`already_processed`): Already approved or denied elsewhere (e.g. Telegram or PushWard).
 - `410 Gone` (`alert_moved_on`): Request expired before the tap arrived.
 - `404 Not Found` (`not_found`): Unknown request ID.
 
 ### 5. Revoke a Window: `POST /approvals/windows/{windowId}/revoke`
 
-Closes an owner window or a write window. Accepts the approver token or the opener token.
+Closes an owner window or a tap window (reads, writes, or reads + writes). Accepts the approver token or the opener token.
 
 Request body:
 
@@ -133,12 +135,13 @@ Request body:
 }
 ```
 
-Response (`200 OK`) for a write window:
+Response (`200 OK`) for a tap window:
 
 ```json
 {
   "ok": true,
   "window_id": "77a722cdd4acb2b3",
+  "scope": "reads_writes",
   "follow_up_grants_removed": 2
 }
 ```
@@ -149,7 +152,7 @@ For an owner window the response is `{ "ok": true, "window_id": "..." }`. `409 a
 
 <a id="owner-windows"></a>
 
-An owner window lets reads in the configured vault proceed without a tap, from before any request exists. Rules, limits, and the Telegram side: [owner-window.md](owner-window.md). These two routes accept the approver token or the **opener token** (`SECRET_GATE_OPENER_TOKEN_SHA256`). The opener token can use these routes and the revoke route above and nothing else: `GET /approvals`, `/approvals/events`, and `decide` answer `403` for it.
+An owner window lets reads, writes (new items only), or reads + writes in the configured vault proceed without a tap, from before any request exists. Rules, limits, and the Telegram side: [owner-window.md](owner-window.md). These two routes accept the approver token or the **opener token** (`SECRET_GATE_OPENER_TOKEN_SHA256`). The opener token can use these routes and the revoke route above and nothing else: `GET /approvals`, `/approvals/events`, and `decide` answer `403` for it.
 
 Open (needs `OWNER_WINDOW_VAULTS` and the `owner_windows` setting on):
 
@@ -157,17 +160,17 @@ Open (needs `OWNER_WINDOW_VAULTS` and the `owner_windows` setting on):
 POST /approvals/windows
 Authorization: Bearer <opener or approver token>
 
-{ "minutes": 30, "vault": "AI Agents", "approver": "voice-workspace (control)" }
+{ "mode": "reads_writes", "minutes": 30, "vault": "AI Agents", "approver": "voice-workspace (control)" }
 ```
 
-`minutes` is `0` or omitted for the default (`OWNER_WINDOW_TTL`), otherwise 5 up to `OWNER_WINDOW_MAX`. `vault` defaults to the first configured vault. Optional advisory pins: `machine`, `agent_id` (clients report these themselves). `approver` is a label shown in alerts and the audit log.
+`mode` defaults to `"reads"` and accepts `"reads"`, `"writes"`, or `"reads_writes"`. `minutes` is `0` or omitted for the default (`OWNER_WINDOW_TTL` / `WRITE_WINDOW_TTL`, both `30m`), otherwise 5 up to `OWNER_WINDOW_MAX`. `vault` defaults to the first configured vault. Optional advisory pins: `machine`, `agent_id` (clients report these themselves). `approver` is a label shown in alerts and the audit log.
 
 | Status | Meaning |
 |---|---|
 | `201` | `{ "ok": true, "window": WindowInfo }` |
 | `409 already_open` | A window is already open for the vault. It comes back unchanged; it is never extended. |
-| `422 invalid_minutes`, `422 unknown_vault` | The request is outside the configured limits. |
-| `403 owner_windows_off` | The feature is off or no vault is configured. |
+| `422 invalid_minutes`, `422 invalid_mode`, `422 unknown_vault` | The request is outside the configured limits. |
+| `403 owner_windows_off`, `403 write_windows_off` | The feature is off, no vault is configured, or `WRITE_WINDOW_TTL=0`. |
 | `429 rate_limited` | Too many windows in the last hour or day. |
 | `503 audit_unavailable` | No channel could announce the window, so nothing was opened. |
 
@@ -179,6 +182,7 @@ List: `GET /approvals/windows` returns `{ "windows": [WindowInfo, ...] }`.
 {
   "id": "9f1c2e7a5b3d4e60",
   "vault": "AI Agents",
+  "mode": "reads_writes",
   "tag": "",
   "source": "api",
   "opener": "voice-workspace (control)",

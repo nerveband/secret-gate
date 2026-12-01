@@ -39,19 +39,27 @@ func TestSendApprovalRequestIncludesAutoApproveButton(t *testing.T) {
 		Secrets:          []models.SecretRequest{{SecretName: "deploy-key", Vault: "AI Agents", Fields: []string{"username", "password"}}},
 	}
 
-	if _, err := client.SendApprovalRequest(req, "http://example.test", 30*time.Minute); err != nil {
+	if _, err := client.SendApprovalRequest(req, "http://example.test", models.WindowTTLs{Read: 30 * time.Minute, Write: 30 * time.Minute}); err != nil {
 		t.Fatalf("SendApprovalRequest: %v", err)
 	}
 
-	if len(sent.ReplyMarkup.InlineKeyboard) < 2 {
-		t.Fatalf("expected two keyboard rows, got %#v", sent.ReplyMarkup.InlineKeyboard)
+	if len(sent.ReplyMarkup.InlineKeyboard) != 4 {
+		t.Fatalf("expected four keyboard rows, got %#v", sent.ReplyMarkup.InlineKeyboard)
 	}
 	button := sent.ReplyMarkup.InlineKeyboard[0][1]
-	if button.Text != "✅ Approve 30m" {
-		t.Fatalf("auto-approve button text = %q, want approve duration", button.Text)
+	if button.Text != "✅ Allow reads 30m" {
+		t.Fatalf("auto-approve button text = %q, want Allow reads 30m", button.Text)
 	}
 	if button.CallbackData != "approve_window:request-id" {
 		t.Fatalf("auto-approve callback = %q, want approve_window:request-id", button.CallbackData)
+	}
+	writesBtn := sent.ReplyMarkup.InlineKeyboard[1][0]
+	if writesBtn.Text != "✅ Allow writes for 30 min" || writesBtn.CallbackData != "approve_writes:request-id" {
+		t.Fatalf("writes button = %+v", writesBtn)
+	}
+	rwBtn := sent.ReplyMarkup.InlineKeyboard[2][0]
+	if rwBtn.Text != "✅ Allow reads + writes for 30 min" || rwBtn.CallbackData != "approve_read_write:request-id" {
+		t.Fatalf("reads+writes button = %+v", rwBtn)
 	}
 	if sent.ParseMode != "HTML" {
 		t.Fatalf("parse mode = %q, want HTML", sent.ParseMode)
@@ -80,12 +88,15 @@ func TestWriteApprovalOffersWriteWindowNotReadWindow(t *testing.T) {
 		{Item: "ASC key", Operation: "update", Fields: map[string]string{"p8": "asc-secret-value", "key_id": "asc-key-id-value"}},
 	}}
 
-	if _, err := client.SendApprovalRequest(req, "", 15*time.Minute); err != nil {
+	if _, err := client.SendApprovalRequest(req, "", models.WindowTTLs{Read: 30 * time.Minute, Write: 30 * time.Minute}); err != nil {
 		t.Fatal(err)
 	}
-	row := sent.ReplyMarkup.InlineKeyboard[0]
-	if len(row) != 2 || row[1].CallbackData != "approve_writes:write-id" || row[1].Text != "✅ Approve + writes 15m" {
-		t.Fatalf("write approval row = %#v", row)
+	rows := sent.ReplyMarkup.InlineKeyboard
+	if len(rows) != 4 || rows[0][0].CallbackData != "approve:write-id" ||
+		rows[1][0].CallbackData != "approve_writes:write-id" || rows[1][0].Text != "✅ Allow writes for 30 min" ||
+		rows[2][0].CallbackData != "approve_read_write:write-id" || rows[2][0].Text != "✅ Allow reads + writes for 30 min" ||
+		rows[3][0].CallbackData != "deny:write-id" {
+		t.Fatalf("write approval keyboard = %#v", rows)
 	}
 	for _, want := range []string{"Write 2 items in the \"AI Agents\" vault", "• Create \"Play key\" (fields: json)", "• Update \"ASC key\" (fields: key_id, p8)"} {
 		if !strings.Contains(sent.Text, want) {
@@ -98,11 +109,11 @@ func TestWriteApprovalOffersWriteWindowNotReadWindow(t *testing.T) {
 		}
 	}
 
-	if _, err := client.SendApprovalRequest(req, "", 0); err != nil {
+	if _, err := client.SendApprovalRequest(req, "", models.WindowTTLs{}); err != nil {
 		t.Fatal(err)
 	}
-	if len(sent.ReplyMarkup.InlineKeyboard[0]) != 1 {
-		t.Fatalf("disabled write window still offered: %#v", sent.ReplyMarkup.InlineKeyboard[0])
+	if len(sent.ReplyMarkup.InlineKeyboard) != 2 || len(sent.ReplyMarkup.InlineKeyboard[0]) != 1 {
+		t.Fatalf("disabled write window still offered: %#v", sent.ReplyMarkup.InlineKeyboard)
 	}
 }
 
@@ -227,11 +238,11 @@ func TestUpdateApprovalRequestTreatsNotModifiedAsSuccess(t *testing.T) {
 	client := New("token", 456)
 	client.baseURL = server.URL
 	req := &models.ApprovalRequest{ID: "id", SecretName: "account", Vault: "Agents", Action: "read"}
-	if err := client.UpdateApprovalRequest(123, req, time.Hour); err != nil {
+	if err := client.UpdateApprovalRequest(123, req, models.WindowTTLs{Read: time.Hour, Write: 30 * time.Minute}); err != nil {
 		t.Fatalf("not-modified edit must succeed: %v", err)
 	}
 	description = "Bad Request: message to edit not found"
-	if err := client.UpdateApprovalRequest(123, req, time.Hour); err == nil || !strings.Contains(err.Error(), "message to edit not found") {
+	if err := client.UpdateApprovalRequest(123, req, models.WindowTTLs{Read: time.Hour, Write: 30 * time.Minute}); err == nil || !strings.Contains(err.Error(), "message to edit not found") {
 		t.Fatalf("other Telegram errors must surface, got %v", err)
 	}
 }

@@ -22,10 +22,10 @@ func TestCardReadShowsPurposeAndMaskedCardWithoutWindows(t *testing.T) {
 	if got := approvedMessage(req, "nerveband", "One use"); !strings.Contains(got, "aa.com checkout, Visa ending 1111") {
 		t.Fatalf("approved message = %s", got)
 	}
-	kb := approvalKeyboard(req, 30*time.Minute)
+	kb := approvalKeyboard(req, models.WindowTTLs{Read: 30 * time.Minute, Write: 30 * time.Minute})
 	for _, row := range kb.InlineKeyboard {
 		for _, b := range row {
-			if strings.HasPrefix(b.CallbackData, "approve_window") || strings.HasPrefix(b.CallbackData, "approve_writes") {
+			if strings.HasPrefix(b.CallbackData, "approve_window") || strings.HasPrefix(b.CallbackData, "approve_writes") || strings.HasPrefix(b.CallbackData, "approve_read_write") {
 				t.Fatalf("card read offers %q", b.Text)
 			}
 		}
@@ -42,7 +42,7 @@ func TestCardReadWithAmountAsksToApproveThatAmount(t *testing.T) {
 	if text := approvalMessage(req); !strings.Contains(text, "Approve $412.30 at aa.com checkout, Visa ending 1111, expires 08/2027") || !strings.Contains(text, "Amount:\n<b>$412.30</b>") {
 		t.Fatalf("message = %s", text)
 	}
-	if b := approvalKeyboard(req, 0).InlineKeyboard[0][0]; b.Text != "✅ Approve $412.30" || b.CallbackData != "approve:r3" {
+	if b := approvalKeyboard(req, models.WindowTTLs{}).InlineKeyboard[0][0]; b.Text != "✅ Approve $412.30" || b.CallbackData != "approve:r3" {
 		t.Fatalf("approve button = %+v", b)
 	}
 }
@@ -60,7 +60,7 @@ func TestOwnerEntryWriteLinksTheEntryPageInsteadOfApprove(t *testing.T) {
 	if !strings.Contains(text, "You enter: cvv") || !strings.Contains(text, "Fields: zip") || !strings.Contains(text, "credit card") || strings.Contains(text, "02139") {
 		t.Fatalf("message = %s", text)
 	}
-	kb := approvalKeyboard(req, 15*time.Minute)
+	kb := approvalKeyboard(req, models.WindowTTLs{Read: 30 * time.Minute, Write: 30 * time.Minute})
 	if len(kb.InlineKeyboard) != 2 || kb.InlineKeyboard[0][0].URL != req.EntryURL || kb.InlineKeyboard[0][0].CallbackData != "" ||
 		kb.InlineKeyboard[1][0].CallbackData != "deny:r2" {
 		t.Fatalf("keyboard = %+v", kb.InlineKeyboard)

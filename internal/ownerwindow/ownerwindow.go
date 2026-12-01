@@ -22,22 +22,45 @@ import (
 	"time"
 )
 
+// Window access modes.
+const (
+	ModeReads       = "reads"
+	ModeWrites      = "writes"
+	ModeReadsWrites = "reads_writes"
+)
+
+// NormalizeMode maps user-supplied mode strings and aliases to a canonical mode.
+// An empty string defaults to ModeReads.
+func NormalizeMode(s string) (string, bool) {
+	switch strings.ToLower(strings.TrimSpace(s)) {
+	case "", "read", "reads":
+		return ModeReads, true
+	case "write", "writes":
+		return ModeWrites, true
+	case "reads_writes", "read_write", "reads+writes", "read+write", "rw", "both", "all":
+		return ModeReadsWrites, true
+	}
+	return "", false
+}
+
 // Why a request is not covered, or why a window closed.
 const (
-	ReasonNoWindow       = "no_window"
-	ReasonVault          = "vault"
-	ReasonUntagged       = "untagged"
-	ReasonControlPlane   = "control_plane"
-	ReasonCategory       = "category"
-	ReasonPasskey        = "passkey"
-	ReasonAttachment     = "attachment"
-	ReasonPin            = "pin"
-	ReasonBudgetRequests = "budget_requests"
-	ReasonBudgetItems    = "budget_items"
-	ReasonAudit          = "audit_unavailable"
-	ReasonExpired        = "expired"
-	ReasonRevoked        = "revoked"
-	ReasonRestart        = "restart"
+	ReasonNoWindow         = "no_window"
+	ReasonVault            = "vault"
+	ReasonMode             = "mode"
+	ReasonUpdateNotCovered = "update_not_covered"
+	ReasonUntagged         = "untagged"
+	ReasonControlPlane     = "control_plane"
+	ReasonCategory         = "category"
+	ReasonPasskey          = "passkey"
+	ReasonAttachment       = "attachment"
+	ReasonPin              = "pin"
+	ReasonBudgetRequests   = "budget_requests"
+	ReasonBudgetItems      = "budget_items"
+	ReasonAudit            = "audit_unavailable"
+	ReasonExpired          = "expired"
+	ReasonRevoked          = "revoked"
+	ReasonRestart          = "restart"
 )
 
 // ReasonText describes a reason for the owner in one short phrase.
@@ -47,6 +70,10 @@ func ReasonText(reason string) string {
 		return "no window is open"
 	case ReasonVault:
 		return "the item is in a vault the window does not cover"
+	case ReasonMode:
+		return "the open window does not cover this action"
+	case ReasonUpdateNotCovered:
+		return "write windows cover new items only"
 	case ReasonUntagged:
 		return "the item is not tagged for windows"
 	case ReasonControlPlane:
@@ -91,16 +118,17 @@ var deniedCategories = map[string]bool{
 
 // Item is what Connect says about one requested item.
 type Item struct {
-	Vault    string
-	Title    string
-	Category string
-	Tags     []string
+	Vault     string
+	Title     string
+	Category  string
+	Operation string // "create" or "update" for writes; empty for reads
+	Tags      []string
 	// Fields are the requested selectors; empty means every field.
 	Fields []string
 	// FieldLabels lists every field label and ID on the item, used to see
 	// what an empty selection would release.
 	FieldLabels []string
-	// Attachments is true when the request names a file: selector.
+	// Attachments is true when the request names a file: selector or uploads files.
 	Attachments bool
 }
 
@@ -166,6 +194,25 @@ func (p Policy) CheckLegacy(it Item) (bool, string) {
 	return true, ""
 }
 
+// CheckWrite decides whether a write-capable owner window over vaults may
+// cover a new-item creation. It enforces the same control-plane, category,
+// passkey, attachment, and vault rules as reads without requiring a tag on
+// an item that does not yet exist.
+func (p Policy) CheckWrite(it Item, vaults []string) (bool, string) {
+	if ok, reason := p.CheckLegacy(it); !ok {
+		return false, reason
+	}
+	if deniedCategories[strings.ToUpper(it.Category)] {
+		return false, ReasonCategory
+	}
+	for _, v := range vaults {
+		if strings.EqualFold(strings.TrimSpace(v), strings.TrimSpace(it.Vault)) {
+			return true, ""
+		}
+	}
+	return false, ReasonVault
+}
+
 // Check decides whether an owner window over vaults may cover the item.
 func (p Policy) Check(it Item, vaults []string) (bool, string) {
 	if ok, reason := p.CheckLegacy(it); !ok {
@@ -199,6 +246,7 @@ func (p Policy) Check(it Item, vaults []string) (bool, string) {
 type Window struct {
 	ID          string
 	Vault       string
+	Mode        string // reads | writes | reads_writes
 	Tag         string
 	Source      string // telegram-panel, telegram-command, api
 	Opener      string // who opened it: a Telegram name or an API label
@@ -220,6 +268,26 @@ type Window struct {
 	lastCounts time.Time
 }
 
+// EffectiveMode returns the window's normalized mode (defaulting to reads).
+func (w Window) EffectiveMode() string {
+	if w.Mode == "" {
+		return ModeReads
+	}
+	return w.Mode
+}
+
+// AllowsReads reports whether the window covers read requests.
+func (w Window) AllowsReads() bool {
+	m := w.EffectiveMode()
+	return m == ModeReads || m == ModeReadsWrites
+}
+
+// AllowsWrites reports whether the window covers new-item write requests.
+func (w Window) AllowsWrites() bool {
+	m := w.EffectiveMode()
+	return m == ModeWrites || m == ModeReadsWrites
+}
+
 // Limits bound how often and how long windows may be open.
 type Limits struct {
 	Ceiling      time.Duration // longest single window
@@ -230,6 +298,7 @@ type Limits struct {
 // Open parameters.
 type OpenParams struct {
 	Vault       string
+	Mode        string // reads (default), writes, or reads_writes
 	Tag         string
 	Source      string
 	Opener      string
@@ -312,8 +381,12 @@ func (s *Store) Open(p OpenParams, lim Limits) (Window, error) {
 			return Window{}, ErrDailyCap
 		}
 	}
+	mode := p.Mode
+	if mode == "" {
+		mode = ModeReads
+	}
 	w := &Window{
-		ID: randomID(), Vault: p.Vault, Tag: p.Tag, Source: p.Source, Opener: p.Opener,
+		ID: randomID(), Vault: p.Vault, Mode: mode, Tag: p.Tag, Source: p.Source, Opener: p.Opener,
 		Machine: p.Machine, AgentID: p.AgentID,
 		OpenedAt: now, ExpiresAt: now.Add(p.TTL),
 		MaxRequests: p.MaxRequests, MaxItems: p.MaxItems,
@@ -337,9 +410,10 @@ func (w *Window) snapshot() Window {
 	return c
 }
 
-// TakeRequest is one read to evaluate.
+// TakeRequest is one read or write to evaluate.
 type TakeRequest struct {
 	Items   []Item
+	Write   bool
 	Machine string
 	AgentID string
 	Policy  Policy
@@ -394,8 +468,23 @@ func (s *Store) Take(r TakeRequest) TakeResult {
 		if w == nil {
 			return TakeResult{Reason: ReasonVault, Window: seenWindow.snapshot()}
 		}
-		if ok, reason := r.Policy.Check(it, []string{w.Vault}); !ok {
-			return TakeResult{Reason: reason, Window: w.snapshot()}
+		if r.Write {
+			if !w.AllowsWrites() {
+				return TakeResult{Reason: ReasonMode, Window: w.snapshot()}
+			}
+			if it.Operation != "create" {
+				return TakeResult{Reason: ReasonUpdateNotCovered, Window: w.snapshot()}
+			}
+			if ok, reason := r.Policy.CheckWrite(it, []string{w.Vault}); !ok {
+				return TakeResult{Reason: reason, Window: w.snapshot()}
+			}
+		} else {
+			if !w.AllowsReads() {
+				return TakeResult{Reason: ReasonMode, Window: w.snapshot()}
+			}
+			if ok, reason := r.Policy.Check(it, []string{w.Vault}); !ok {
+				return TakeResult{Reason: reason, Window: w.snapshot()}
+			}
 		}
 		if w.Machine != "" && !strings.EqualFold(w.Machine, r.Machine) {
 			return TakeResult{Reason: ReasonPin, Window: w.snapshot()}

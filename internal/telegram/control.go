@@ -30,7 +30,7 @@ const (
 // Commands the bot understands, registered with Telegram's command menu.
 var Commands = []struct{ Command, Description string }{
 	{"panel", "Control panel to pin"},
-	{"open", "Open a read window: /open [minutes]"},
+	{"open", "Open a window: /open [reads|writes|rw] [minutes]"},
 	{"close", "Close every open window"},
 	{"windows", "Show open windows"},
 	{"pending", "Show requests waiting for a decision"},
@@ -111,6 +111,7 @@ type SettingsView struct {
 type WindowView struct {
 	ID          string
 	Vault       string
+	Mode        string // reads (default) | writes | reads_writes
 	Tag         string
 	Source      string
 	Opener      string
@@ -124,6 +125,37 @@ type WindowView struct {
 	MaxItems    int
 }
 
+// TapWindowView describes an active tap-opened window for /windows.
+type TapWindowView struct {
+	ID        string
+	Mode      string // reads | writes | reads_writes
+	Vault     string
+	Approver  string
+	ExpiresAt time.Time
+}
+
+func modeTitle(mode string) string {
+	switch mode {
+	case "writes":
+		return "Writes"
+	case "reads_writes":
+		return "Reads + writes"
+	default:
+		return "Reads"
+	}
+}
+
+func modeUnit(mode string) string {
+	switch mode {
+	case "writes":
+		return "writes"
+	case "reads_writes":
+		return "requests"
+	default:
+		return "reads"
+	}
+}
+
 func clock(t time.Time) string { return tz.Clock(t) }
 
 func minutes(w WindowView) int {
@@ -134,15 +166,28 @@ func esc(s string) string { return html.EscapeString(s) }
 
 // scopeLines states what a window covers, in the words used on every card.
 // An empty tag means every item in the vault.
-func scopeLines(vault, tag string, maxRequests, maxItems int) string {
+func scopeLines(vault, mode, tag string, maxRequests, maxItems int) string {
 	which := "every item in it"
 	if tag != "" {
 		which = "items tagged <code>" + esc(tag) + "</code> only"
 	}
-	return "Vault: <b>" + esc(vault) + "</b>, " + which + "\n" +
-		"Reads only. Values go to commands, never to the model.\n" +
-		"Not covered: cards, bank, passkeys, files, writes, or Secret Gate credentials.\n" +
-		fmt.Sprintf("Max %d reads and %d items.", maxRequests, maxItems)
+	switch mode {
+	case "writes":
+		return "Vault: <b>" + esc(vault) + "</b>\n" +
+			"Writes only: new items, plus follow-up updates to items written under this window. Does not cover reads or updates to existing items.\n" +
+			"Not covered: cards, bank, passkeys, files, or Secret Gate credentials.\n" +
+			fmt.Sprintf("Max %d writes and %d items.", maxRequests, maxItems)
+	case "reads_writes":
+		return "Vault: <b>" + esc(vault) + "</b>, " + which + "\n" +
+			"Reads (values go to commands, never to the model) and writes (new items, plus follow-up updates to items written under this window).\n" +
+			"Not covered: cards, bank, passkeys, files, updates to existing items, or Secret Gate credentials.\n" +
+			fmt.Sprintf("Max %d requests and %d items.", maxRequests, maxItems)
+	default:
+		return "Vault: <b>" + esc(vault) + "</b>, " + which + "\n" +
+			"Reads only. Values go to commands, never to the model.\n" +
+			"Not covered: cards, bank, passkeys, files, writes, or Secret Gate credentials.\n" +
+			fmt.Sprintf("Max %d reads and %d items.", maxRequests, maxItems)
+	}
 }
 
 // HelpMessage lists the commands.
@@ -161,29 +206,43 @@ func button(text, data string) InlineKeyboardButton {
 }
 
 // PanelMessage is the control message the owner pins.
-func PanelMessage(open []WindowView, defaultMinutes int, owner bool) (string, *InlineKeyboardMarkup) {
+func PanelMessage(open []WindowView, readMinutes, writeMinutes int, owner bool) (string, *InlineKeyboardMarkup) {
 	var b strings.Builder
 	b.WriteString("🔐 <b>Secret Gate</b>\n")
 	if len(open) == 0 {
-		b.WriteString("No read window is open.")
+		b.WriteString("No window is open.")
 	}
 	for _, w := range open {
-		b.WriteString(fmt.Sprintf("🟢 %s open until %s (%d of %d reads)\n", esc(w.Vault), clock(w.ExpiresAt), w.Requests, w.MaxRequests))
+		b.WriteString(fmt.Sprintf("🟢 %s (%s) open until %s (%d of %d %s)\n",
+			esc(w.Vault), strings.ToLower(modeTitle(w.Mode)), clock(w.ExpiresAt), w.Requests, w.MaxRequests, modeUnit(w.Mode)))
 	}
 	var rows [][]InlineKeyboardButton
 	if owner {
 		rows = append(rows, []InlineKeyboardButton{
-			button(fmt.Sprintf("🔓 Open reads %dm", defaultMinutes), CBOpen+":0"),
-			button("🛑 Close all", CBCloseAll+":x"),
+			button(fmt.Sprintf("🔓 Allow reads for %d min", readMinutes), CBOpen+":0"),
 		})
+		if writeMinutes > 0 {
+			rwMinutes := readMinutes
+			if writeMinutes < rwMinutes || rwMinutes <= 0 {
+				rwMinutes = writeMinutes
+			}
+			rows = append(rows,
+				[]InlineKeyboardButton{button(fmt.Sprintf("✍️ Allow writes for %d min", writeMinutes), CBOpen+":writes:0")},
+				[]InlineKeyboardButton{button(fmt.Sprintf("🔓 Allow reads + writes for %d min", rwMinutes), CBOpen+":reads_writes:0")},
+			)
+		}
+		rows = append(rows, []InlineKeyboardButton{button("🛑 Close all", CBCloseAll+":x"), button("📋 Pending", CBPending+":x")})
+		rows = append(rows, []InlineKeyboardButton{button("⚙️ Settings", CBSettings+":x")})
+	} else {
+		rows = append(rows, []InlineKeyboardButton{button("📋 Pending", CBPending+":x"), button("⚙️ Settings", CBSettings+":x")})
 	}
-	rows = append(rows, []InlineKeyboardButton{button("📋 Pending", CBPending+":x"), button("⚙️ Settings", CBSettings+":x")})
 	return strings.TrimRight(b.String(), "\n"), &InlineKeyboardMarkup{InlineKeyboard: rows}
 }
 
 // WindowConfirm is the content of the confirm card.
 type WindowConfirm struct {
 	Vault       string
+	Mode        string // reads (default) | writes | reads_writes
 	Tag         string
 	Minutes     int
 	Until       time.Time
@@ -194,7 +253,14 @@ type WindowConfirm struct {
 
 // WindowConfirmMessage asks the owner to confirm a window with its exact scope.
 func WindowConfirmMessage(c WindowConfirm) (string, *InlineKeyboardMarkup) {
-	text := "🔓 <b>Open a read window?</b>\n" + scopeLines(c.Vault, c.Tag, c.MaxRequests, c.MaxItems) +
+	heading := "🔓 <b>Open a read window?</b>\n"
+	switch c.Mode {
+	case "writes":
+		heading = "✍️ <b>Open a write window?</b>\n"
+	case "reads_writes":
+		heading = "🔓 <b>Open a reads + writes window?</b>\n"
+	}
+	text := heading + scopeLines(c.Vault, c.Mode, c.Tag, c.MaxRequests, c.MaxItems) +
 		fmt.Sprintf("\n\nUntil <b>%s</b> (%d min). It ends on its own; /close ends it early.", clock(c.Until), c.Minutes)
 	return text, &InlineKeyboardMarkup{InlineKeyboard: [][]InlineKeyboardButton{{
 		button("✅ Open until "+tz.HM(c.Until), CBConfirm+":"+c.Nonce),
@@ -213,9 +279,9 @@ func WindowOpenedMessage(w WindowView) (string, *InlineKeyboardMarkup) {
 	if w.Opener != "" {
 		by = " Opened by " + esc(w.Opener) + "."
 	}
-	text := fmt.Sprintf("🟢 <b>Reads open until %s</b> (%d min)\n", clock(w.ExpiresAt), minutes(w)) +
-		scopeLines(w.Vault, w.Tag, w.MaxRequests, w.MaxItems) + "\n" +
-		fmt.Sprintf("%d of %d reads so far.%s", w.Requests, w.MaxRequests, by) +
+	text := fmt.Sprintf("🟢 <b>%s open until %s</b> (%d min)\n", modeTitle(w.Mode), clock(w.ExpiresAt), minutes(w)) +
+		scopeLines(w.Vault, w.Mode, w.Tag, w.MaxRequests, w.MaxItems) + "\n" +
+		fmt.Sprintf("%d of %d %s so far.%s", w.Requests, w.MaxRequests, modeUnit(w.Mode), by) +
 		"\nWindow: <code>" + esc(w.ID) + "</code>"
 	return text, closeKeyboard(w.ID)
 }
@@ -224,9 +290,10 @@ func closeKeyboard(id string) *InlineKeyboardMarkup {
 	return &InlineKeyboardMarkup{InlineKeyboard: [][]InlineKeyboardButton{{button("🛑 Close now", CBClose+":"+id)}}}
 }
 
-// WindowUse describes one first read of an item under a window.
+// WindowUse describes one covered read or write under an owner window.
 type WindowUse struct {
 	Window  WindowView
+	Write   bool
 	Items   []string
 	Fields  []string
 	Agent   string // runtime, provider, project, machine in one line
@@ -234,7 +301,7 @@ type WindowUse struct {
 	Request string
 }
 
-// WindowUsedMessage is the audit message for the first read of an item.
+// WindowUsedMessage is the audit message for an owner window use.
 func WindowUsedMessage(u WindowUse) (string, *InlineKeyboardMarkup) {
 	items := make([]string, 0, len(u.Items))
 	for _, it := range u.Items {
@@ -244,15 +311,19 @@ func WindowUsedMessage(u WindowUse) (string, *InlineKeyboardMarkup) {
 	if len(u.Fields) > 0 {
 		fields = esc(strings.Join(u.Fields, ", "))
 	}
-	text := "📖 <b>Read via window</b>: " + strings.Join(items, ", ") + "\nFields: " + fields
+	heading := "📖 <b>Read via window</b>: "
+	if u.Write {
+		heading = "✍️ <b>Write via window</b>: "
+	}
+	text := heading + strings.Join(items, ", ") + "\nFields: " + fields
 	if u.Agent != "" {
 		text += "\nBy: " + esc(u.Agent)
 	}
 	if u.Reason != "" {
 		text += "\nReason: <b>" + esc(u.Reason) + "</b>"
 	}
-	text += fmt.Sprintf("\n%d of %d reads, %d of %d items. Ends %s.",
-		u.Window.Requests, u.Window.MaxRequests, len(u.Window.Items), u.Window.MaxItems, clock(u.Window.ExpiresAt))
+	text += fmt.Sprintf("\n%d of %d %s, %d of %d items. Ends %s.",
+		u.Window.Requests, u.Window.MaxRequests, modeUnit(u.Window.Mode), len(u.Window.Items), u.Window.MaxItems, clock(u.Window.ExpiresAt))
 	return text, closeKeyboard(u.Window.ID)
 }
 
@@ -268,22 +339,31 @@ func WindowClosedMessage(w WindowView) string {
 	if end.IsZero() {
 		end = w.ExpiresAt
 	}
-	return fmt.Sprintf("⌛ <b>Reads window closed</b> at %s: %s\n%d of %d reads, %d items.\nVault: %s\nWindow: <code>%s</code>",
-		clock(end), esc(w.CloseReason), w.Requests, w.MaxRequests, len(w.Items), esc(w.Vault), esc(w.ID))
+	return fmt.Sprintf("⌛ <b>%s window closed</b> at %s: %s\n%d of %d %s, %d items.\nVault: %s\nWindow: <code>%s</code>",
+		modeTitle(w.Mode), clock(end), esc(w.CloseReason), w.Requests, w.MaxRequests, modeUnit(w.Mode), len(w.Items), esc(w.Vault), esc(w.ID))
 }
 
-// WindowListMessage shows the open windows.
-func WindowListMessage(ws []WindowView) (string, *InlineKeyboardMarkup) {
-	if len(ws) == 0 {
-		return "No read window is open.", nil
+// WindowListMessage shows the open owner windows and any active tap windows.
+func WindowListMessage(ws []WindowView, tap ...TapWindowView) (string, *InlineKeyboardMarkup) {
+	if len(ws) == 0 && len(tap) == 0 {
+		return "No window is open.", nil
 	}
 	var b strings.Builder
 	b.WriteString("🟢 <b>Open windows</b>\n")
 	var rows [][]InlineKeyboardButton
 	for _, w := range ws {
-		b.WriteString(fmt.Sprintf("%s until %s: %d of %d reads, %d of %d items (<code>%s</code>)\n",
-			esc(w.Vault), clock(w.ExpiresAt), w.Requests, w.MaxRequests, len(w.Items), w.MaxItems, esc(w.ID)))
+		b.WriteString(fmt.Sprintf("%s (%s) until %s: %d of %d %s, %d of %d items (<code>%s</code>)\n",
+			esc(w.Vault), strings.ToLower(modeTitle(w.Mode)), clock(w.ExpiresAt), w.Requests, w.MaxRequests, modeUnit(w.Mode), len(w.Items), w.MaxItems, esc(w.ID)))
 		rows = append(rows, []InlineKeyboardButton{button("🛑 Close "+w.Vault, CBClose+":"+w.ID)})
+	}
+	for _, tw := range tap {
+		vault := ""
+		if tw.Vault != "" {
+			vault = " in " + esc(tw.Vault)
+		}
+		b.WriteString(fmt.Sprintf("%s%s until %s (<code>%s</code>)\n",
+			modeTitle(tw.Mode), vault, clock(tw.ExpiresAt), esc(tw.ID)))
+		rows = append(rows, []InlineKeyboardButton{button("🛑 Revoke "+strings.ToLower(modeTitle(tw.Mode)), "revoke_window:"+tw.ID)})
 	}
 	return strings.TrimRight(b.String(), "\n"), &InlineKeyboardMarkup{InlineKeyboard: rows}
 }
@@ -310,9 +390,9 @@ func SettingsMessage(v SettingsView) (string, *InlineKeyboardMarkup) {
 	if !v.OwnerWindowsAvailable {
 		b.WriteString(" (no vault is configured, so it cannot be turned on)")
 	}
-	b.WriteString("\nOpen a read window from here before any request exists.\n\n")
+	b.WriteString("\nOpen a reads, writes, or reads + writes window from here before any request exists.\n\n")
 	b.WriteString("⏱ <b>Tap windows</b>: " + onOff(v.TapWindows))
-	b.WriteString("\nThe \"Approve 30m\" and \"Approve + writes\" buttons on approval cards.\n\n")
+	b.WriteString("\nThe timed window buttons (reads, writes, reads + writes) on approval cards.\n\n")
 	zone := v.Timezone
 	if zone == "" {
 		zone = tz.Default

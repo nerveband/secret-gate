@@ -12,7 +12,7 @@ A window covers a read only when every rule holds. Otherwise the request gets th
 | Never Secret Gate's own credentials | Titles matching `secret gate` or `pushward` (the approver and opener tokens, the Connect token and credentials file, the service account token, the PushWard key) are never covered. They would let an agent approve its own requests, cards and writes included. The rule is narrow on purpose: an item that merely mentions Telegram, Connect, or a service account is covered. `OWNER_WINDOW_DENY` adds a pattern; it cannot remove these. If a Secret Gate credential has a title without those words, add it there. |
 | Never cards, bank, identity | `CREDIT_CARD`, `BANK_ACCOUNT`, `IDENTITY`, `PASSPORT`, `DRIVER_LICENSE`, `SOCIAL_SECURITY_NUMBER`, `MEDICAL_RECORD` items are never covered. Card reads that release a number, CVV, or PIN also keep needing their own tap. |
 | Never passkeys or attachments | A request for a `passkey*` field, a request with no field list on an item that holds one, or a `file:` selector is not covered. |
-| Reads only | Writes never ride a read window. |
+| Mode | `reads` (default), `writes` (new items only, plus same-item follow-ups), or `reads_writes` (both). A read-only window never covers writes; a write-only window never covers reads; write windows never overwrite existing items. |
 | Budget | At most `OWNER_WINDOW_MAX_REQUESTS` (30) covered requests and `OWNER_WINDOW_MAX_ITEMS` (10) distinct items. A request over budget needs a tap and closes the window. |
 | Length | `OWNER_WINDOW_TTL` (30m) by default; `/open <minutes>` may ask for 5 minutes up to `OWNER_WINDOW_MAX` (60m, never above 2 hours). A window never extends: opening again while one is open returns the same window. |
 | Limits on opening | One window per vault, 6 opens per hour, `OWNER_WINDOW_DAILY_MAX` (4h) of window time per rolling 24 hours. |
@@ -34,15 +34,15 @@ Only the approver (`TELEGRAM_APPROVER_USER_ID`, which defaults to `TELEGRAM_CHAT
 | Command | Does |
 |---|---|
 | `/panel` | Posts a control message with buttons. Pin it. |
-| `/open [minutes] [vault]` | Asks to open a window. Nothing opens until you tap the confirm card. |
-| `/close` | Closes every open window. |
-| `/windows` | Lists open windows with a close button each. |
+| `/open [reads|writes|rw] [minutes] [vault]` | Asks to open a window (reads, writes only, or reads + writes). Nothing opens until you tap the confirm card. |
+| `/close` | Closes every open owner and tap window. |
+| `/windows` | Lists open owner and tap windows with a close/revoke button each. |
 | `/pending` | Puts every request that is waiting for a decision into this chat, with approve buttons, silently if alerts are off. |
 | `/settings` | The settings panel. |
 | `/set <name> <value>` | Changes a setting. `default` clears the change. |
 | `/help` | Lists the commands (also in Telegram's `/` menu). |
 
-**Opening a window is two taps.** Tap "🔓 Open reads 30m" on the pinned panel (or send `/open`). A confirm card arrives with the vault, what is covered and excluded, the budget, and the end time. Tap "✅ Open until 2:35 PM". The card has a single-use nonce, bound to your account and that message, and expires after 2 minutes. The card then becomes the window card with a "🛑 Close now" button and a running counter. The first read of each item sends a short audit message with the same button; later reads of that item only move the counter.
+**Opening a window is two taps.** Tap "🔓 Allow reads for 30 min", "✍️ Allow writes for 30 min", or "🔓 Allow reads + writes for 30 min" on the pinned panel (or send `/open [reads|writes|rw]`). A confirm card arrives with the vault, mode, what is covered and excluded, the budget, and the end time. Tap "✅ Open until 2:35 PM". The card has a single-use nonce, bound to your account and that message, and expires after 2 minutes. The card then becomes the window card with a "🛑 Close now" button and a running counter. Covered reads send a short audit message on the first read of each item (later reads of that item move the counter); every covered write sends a fail-closed audit message with the same close button.
 
 ### Alerts: on, silent, off
 
@@ -64,7 +64,7 @@ Settings changes are announced on PushWard and in the audit log.
 |---|---|---|---|
 | `telegram_notifications` (`notifications`, `alerts`) | `on`, `silent`, `off` | `TELEGRAM_NOTIFICATIONS` (`on`) | See above. |
 | `owner_windows` (`windows`, `phone_windows`) | `on`, `off` | `OWNER_WINDOW_ENABLED` (`off`) | Whether you can open windows from the phone. Turning it off closes open windows. Needs `OWNER_WINDOW_VAULTS`. |
-| `tap_windows` (`tap`) | `on`, `off` | `on` | Whether approval cards offer "Approve 30m" and "Approve + writes". Turning it off hides the buttons, refuses the actions, and ends any open tap window. |
+| `tap_windows` (`tap`) | `on`, `off` | `on` | Whether approval cards offer timed window buttons (reads, writes, reads + writes). Turning it off hides the buttons, refuses the actions, and ends any open tap window. |
 | `timezone` (`tz`) | `pst`, `mst`, `cst`, `est`, `utc`, or an IANA name such as `Europe/London` | `TIMEZONE` (`America/Los_Angeles`) | The zone every time in Telegram, PushWard, and the entry page is shown in, on a 12-hour clock with its abbreviation (`2:35 PM PST`, or `PDT` in summer). The panel has buttons for Pacific, Mountain, Central, Eastern, and UTC; `/set timezone <name>` takes any other. |
 
 Changes are saved to `SETTINGS_PATH` (the Docker image sets `/app/state/settings.json`). They survive a container restart. To survive a redeploy that recreates the container, mount a volume at `/app/state`. Without a writable path a change lasts until the next restart, and the panel says so.

@@ -222,6 +222,32 @@ const (
 	AutoApprovedOwnerWindow = "owner_window"
 )
 
+// Window scopes opened by an approval decision or owner window.
+const (
+	WindowScopeReads       = "reads"
+	WindowScopeWrites      = "writes"
+	WindowScopeReadsWrites = "reads_writes"
+)
+
+// WindowTTLs describes the tap-opened windows offered on an approval card.
+// Zero disables that window option.
+type WindowTTLs struct {
+	Read  time.Duration
+	Write time.Duration
+}
+
+// ReadWrite returns the TTL for a combined reads + writes window, or 0 if
+// either read or write windows are disabled.
+func (w WindowTTLs) ReadWrite() time.Duration {
+	if w.Read <= 0 || w.Write <= 0 {
+		return 0
+	}
+	if w.Write < w.Read {
+		return w.Write
+	}
+	return w.Read
+}
+
 // ApprovalRequest represents a request to access a secret
 type ApprovalRequest struct {
 	ID                string          `json:"id"`
@@ -256,8 +282,10 @@ type ApprovalRequest struct {
 	// WindowNote tells the approver why an open owner window did not cover
 	// this request ("the item is not tagged for windows").
 	WindowNote string `json:"window_note,omitempty"`
-	// WindowExpiresAt is when the owner window that approved this read ends.
+	// WindowExpiresAt is when the window opened by or approving this request ends.
 	WindowExpiresAt time.Time  `json:"window_expires_at,omitzero"`
+	// WindowScope records what a window opened by this request covers (reads, writes, reads_writes).
+	WindowScope     string     `json:"window_scope,omitempty"`
 	RemindedAt      *time.Time `json:"reminded_at,omitempty"`
 	ExpiryNotified  bool       `json:"expiry_notified,omitempty"`
 	// Sensitive marks card reads that release a card number, CVV, or PIN,

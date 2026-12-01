@@ -126,15 +126,18 @@ func TestSendApprovalAndWatchAnswer(t *testing.T) {
 			Attachments: []models.Attachment{{ID: "f1", Name: "cert.pem", Size: 512}},
 		}},
 	}
-	slug, err := c.SendApprovalRequest(req, 30*time.Minute)
+	slug, err := c.SendApprovalRequest(req, models.WindowTTLs{Read: 30 * time.Minute, Write: 30 * time.Minute})
 	if err != nil {
 		t.Fatal(err)
 	}
 	if slug != "sg-req1" || created.Slug != "sg-req1" {
 		t.Fatalf("slug = %q, created = %#v", slug, created)
 	}
-	if patched.Content.Template != "approval" || len(patched.Content.Options) != 3 || patched.Content.Options[0].Title != "Approve" {
+	if patched.Content.Template != "approval" || len(patched.Content.Options) != 4 || patched.Content.Options[0].Title != "Approve" {
 		t.Fatalf("patched content = %#v", patched.Content)
+	}
+	if patched.Content.Options[1].ID != "approve_window" || patched.Content.Options[2].ID != "approve_read_write" || patched.Content.Options[3].ID != "deny" {
+		t.Fatalf("read options = %#v", patched.Content.Options)
 	}
 	if created.Name != "Read Deploy Key" || patched.Content.State != "deploy service" {
 		t.Fatalf("name = %q, state = %q", created.Name, patched.Content.State)
@@ -193,5 +196,26 @@ func TestEncryptedAuditNotificationOmitsPlaintextFields(t *testing.T) {
 	}
 	if got.Title != "" || got.Body != "" || got.Subtitle != "" {
 		t.Fatalf("plaintext fields leaked alongside Encrypted: %#v", got)
+	}
+}
+
+func TestWriteApprovalOptionsRespectPushWardLimits(t *testing.T) {
+	req := &models.ApprovalRequest{
+		ID:        "w1",
+		Vault:     "AI Agents",
+		Mutations: []models.ItemMutation{{Item: "API key", Operation: "create"}},
+	}
+	opts := approvalOptions(req, models.WindowTTLs{Read: 30 * time.Minute, Write: 30 * time.Minute})
+	if len(opts) != 4 {
+		t.Fatalf("write options len = %d, want 4: %+v", len(opts), opts)
+	}
+	wantIDs := []string{"approve", "approve_writes", "approve_read_write", "deny"}
+	for i, want := range wantIDs {
+		if opts[i].ID != want {
+			t.Errorf("opt[%d].ID = %q, want %q", i, opts[i].ID, want)
+		}
+		if len([]rune(opts[i].Title)) > 24 {
+			t.Errorf("opt[%d].Title %q exceeds 24-rune PushWard limit", i, opts[i].Title)
+		}
 	}
 }

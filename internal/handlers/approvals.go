@@ -11,7 +11,6 @@ import (
 	"time"
 
 	"github.com/nerveband/secret-gate/internal/config"
-	"github.com/nerveband/secret-gate/internal/logger"
 	"github.com/nerveband/secret-gate/internal/models"
 	"github.com/nerveband/secret-gate/internal/ownerwindow"
 	"github.com/nerveband/secret-gate/internal/store"
@@ -59,6 +58,8 @@ type ApprovalView struct {
 	Approver         string                `json:"approver,omitempty"`
 	AutoApproved     string                `json:"auto_approved,omitempty"`
 	WriteWindowID    string                `json:"write_window_id,omitempty"`
+	WindowExpiresAt  string                `json:"window_expires_at,omitempty"`
+	WindowScope      string                `json:"window_scope,omitempty"`
 	// Sensitive requests (card reads, card or bank account writes, owner entry) offer no windows.
 	Sensitive bool `json:"sensitive,omitempty"`
 	// EntryURL is the owner entry page while the approver still has to type
@@ -84,6 +85,7 @@ type ApprovalEvent struct {
 type WindowInfo struct {
 	ID          string `json:"id"`
 	Vault       string `json:"vault"`
+	Mode        string `json:"mode,omitempty"`
 	Tag         string `json:"tag"`
 	Source      string `json:"source"`
 	Opener      string `json:"opener"`
@@ -97,7 +99,7 @@ type WindowInfo struct {
 
 func windowInfo(w ownerwindow.Window) WindowInfo {
 	return WindowInfo{
-		ID: w.ID, Vault: w.Vault, Tag: w.Tag, Source: w.Source, Opener: w.Opener,
+		ID: w.ID, Vault: w.Vault, Mode: w.EffectiveMode(), Tag: w.Tag, Source: w.Source, Opener: w.Opener,
 		OpenedAt: w.OpenedAt.UTC().Format(time.RFC3339), ExpiresAt: w.ExpiresAt.UTC().Format(time.RFC3339),
 		Requests: w.Requests, MaxRequests: w.MaxRequests, Items: len(w.Items), MaxItems: w.MaxItems,
 	}
@@ -113,7 +115,7 @@ func (h *Handler) emitWindowEvent(eventType string, w ownerwindow.Window, reason
 
 // DecideRequest is the JSON body for POST /approvals/{id}/decide.
 type DecideRequest struct {
-	Action   string `json:"action"`             // approve | approve_window | approve_writes | deny
+	Action   string `json:"action"`             // approve | approve_window | approve_writes | approve_read_write | deny
 	Approver string `json:"approver,omitempty"` // e.g. "voice-workspace"
 }
 
@@ -265,19 +267,22 @@ func (h *Handler) toApprovalView(req *models.ApprovalRequest) ApprovalView {
 	var options []ApprovalOption
 	entryURL := ""
 	if req.Status == models.StatusPending && !req.IsExpired() {
-		ttl := h.windowTTL(req)
+		ttls := h.windowTTLs()
 		if req.AwaitingOwner() {
 			entryURL = h.entryURL(req)
 		} else {
 			options = append(options, ApprovalOption{ID: "approve", Label: "Approve", Style: "primary"})
 		}
-		switch {
-		case req.Sensitive || ttl <= 0:
-			// Card requests are approved one at a time.
-		case !req.IsWrite():
-			options = append(options, ApprovalOption{ID: "approve_window", Label: "Approve " + shortDuration(ttl), Style: "secondary"})
-		default:
-			options = append(options, ApprovalOption{ID: "approve_writes", Label: "Approve + " + shortDuration(ttl), Style: "secondary"})
+		if !req.Sensitive && !req.AwaitingOwner() {
+			if !req.IsWrite() && ttls.Read > 0 {
+				options = append(options, ApprovalOption{ID: "approve_window", Label: "Allow reads for " + longDuration(ttls.Read), Style: "secondary"})
+			}
+			if ttls.Write > 0 {
+				options = append(options, ApprovalOption{ID: "approve_writes", Label: "Allow writes for " + longDuration(ttls.Write), Style: "secondary"})
+			}
+			if rw := ttls.ReadWrite(); rw > 0 {
+				options = append(options, ApprovalOption{ID: "approve_read_write", Label: "Allow reads + writes for " + longDuration(rw), Style: "secondary"})
+			}
 		}
 		options = append(options, ApprovalOption{ID: "deny", Label: "Deny", Style: "destructive"})
 	}
@@ -285,6 +290,10 @@ func (h *Handler) toApprovalView(req *models.ApprovalRequest) ApprovalView {
 	respondedAt := ""
 	if req.RespondedAt != nil {
 		respondedAt = req.RespondedAt.UTC().Format(time.RFC3339)
+	}
+	windowExpiresAt := ""
+	if !req.WindowExpiresAt.IsZero() {
+		windowExpiresAt = req.WindowExpiresAt.UTC().Format(time.RFC3339)
 	}
 
 	return ApprovalView{
@@ -306,6 +315,8 @@ func (h *Handler) toApprovalView(req *models.ApprovalRequest) ApprovalView {
 		Approver:         req.Approver,
 		AutoApproved:     req.AutoApproved,
 		WriteWindowID:    req.WriteWindowID,
+		WindowExpiresAt:  windowExpiresAt,
+		WindowScope:      req.WindowScope,
 		Sensitive:        req.Sensitive,
 		EntryURL:         entryURL,
 	}
@@ -354,12 +365,16 @@ func cardItemName(req *models.ApprovalRequest) string {
 	return ""
 }
 
-func shortDuration(d time.Duration) string {
+func longDuration(d time.Duration) string {
 	if d%time.Hour == 0 {
-		return fmt.Sprintf("%dh", int(d/time.Hour))
+		h := int(d / time.Hour)
+		if h == 1 {
+			return "1 hour"
+		}
+		return fmt.Sprintf("%d hours", h)
 	}
 	if d%time.Minute == 0 {
-		return fmt.Sprintf("%dm", int(d/time.Minute))
+		return fmt.Sprintf("%d min", int(d/time.Minute))
 	}
 	return d.String()
 }
@@ -487,9 +502,9 @@ func (h *Handler) handleApprovalDecide(w http.ResponseWriter, r *http.Request, i
 	}
 	action := strings.TrimSpace(body.Action)
 	switch action {
-	case "approve", "approve_window", "approve_writes", "deny":
+	case "approve", "approve_window", "approve_writes", "approve_read_write", "deny":
 	default:
-		h.writeError(w, http.StatusBadRequest, "unknown_option", "action must be approve, approve_window, approve_writes, or deny")
+		h.writeError(w, http.StatusBadRequest, "unknown_option", "action must be approve, approve_window, approve_writes, approve_read_write, or deny")
 		return
 	}
 	approver := firstNonEmpty(strings.TrimSpace(body.Approver), "approver-api")
@@ -512,16 +527,29 @@ func (h *Handler) handleApprovalDecide(w http.ResponseWriter, r *http.Request, i
 		h.writeError(w, http.StatusConflict, "already_processed", "Request was already processed")
 		return
 	}
-	if (action == "approve_window" || action == "approve_writes") && !h.tapWindowsEnabled() {
+	if req.AwaitingOwner() && action != "deny" {
+		h.writeError(w, http.StatusBadRequest, "unknown_option", "Enter the values on the linked page to approve this write")
+		return
+	}
+	isWindowAction := action == "approve_window" || action == "approve_writes" || action == "approve_read_write"
+	if isWindowAction && !h.tapWindowsEnabled() {
 		h.writeError(w, http.StatusBadRequest, "unknown_option", "Tap windows are off")
 		return
 	}
-	if action == "approve_window" && req.IsWrite() {
+	if req.Sensitive && isWindowAction {
+		h.writeError(w, http.StatusBadRequest, "unknown_option", "Card requests are approved one at a time")
+		return
+	}
+	if action == "approve_window" && (req.IsWrite() || h.config.AutoApproveTTL <= 0) {
 		h.writeError(w, http.StatusBadRequest, "unknown_option", "Read windows do not cover writes")
 		return
 	}
-	if action == "approve_writes" && (!req.IsWrite() || h.config.WriteWindowTTL <= 0) {
+	if action == "approve_writes" && (h.config.WriteWindowTTL <= 0 || req.Vault == "") {
 		h.writeError(w, http.StatusBadRequest, "unknown_option", "Write windows are not available for this request")
+		return
+	}
+	if action == "approve_read_write" && (h.windowTTLs().ReadWrite() <= 0 || req.Vault == "") {
+		h.writeError(w, http.StatusBadRequest, "unknown_option", "Reads + writes windows are not available for this request")
 		return
 	}
 
@@ -552,32 +580,15 @@ func (h *Handler) handleWindowRevoke(w http.ResponseWriter, r *http.Request, win
 		h.writeJSON(w, http.StatusOK, map[string]any{"ok": true, "window_id": windowID})
 		return
 	}
-	window, dropped, open := h.grants.Revoke(windowID)
+	scope, dropped, open := h.revokeTapWindow(windowID, approver)
 	if !open {
 		h.writeError(w, http.StatusConflict, "already_closed", "Window already closed")
 		return
 	}
-	if tg := h.tg(); tg != nil {
-		if err := tg.SendWindowRevoked(window, approver, dropped); err != nil {
-			h.log.Error("Failed to confirm write window revocation", logger.F("error", err.Error(), "window_id", window.ID))
-		}
-	}
-	if h.pwClient != nil {
-		if err := h.pwClient.SendWindowRevoked(window, approver, dropped); err != nil {
-			h.log.Error("Failed to send PushWard write window revocation", logger.F("error", err.Error(), "window_id", window.ID))
-		}
-	}
-	if h.approvals != nil {
-		h.approvals.broadcast(ApprovalEvent{
-			Type:     "window.revoked",
-			WindowID: window.ID,
-			Approver: approver,
-		})
-	}
-	h.log.Info("Write window revoked", logger.F("window_id", window.ID, "revoked_by", approver, "follow_up_grants_removed", dropped))
 	h.writeJSON(w, http.StatusOK, map[string]any{
 		"ok":                       true,
-		"window_id":                window.ID,
+		"window_id":                windowID,
+		"scope":                    scope,
 		"follow_up_grants_removed": dropped,
 	})
 }
@@ -587,6 +598,7 @@ func (h *Handler) handleWindowOpen(w http.ResponseWriter, r *http.Request) {
 	var body struct {
 		Minutes  int    `json:"minutes"`
 		Vault    string `json:"vault"`
+		Mode     string `json:"mode"`
 		Approver string `json:"approver"`
 		Machine  string `json:"machine"`
 		AgentID  string `json:"agent_id"`
@@ -600,7 +612,7 @@ func (h *Handler) handleWindowOpen(w http.ResponseWriter, r *http.Request) {
 		label = label[:60]
 	}
 	win, err := h.openOwnerWindow(openRequest{
-		Minutes: body.Minutes, Vault: body.Vault, Source: sourceAPI, Opener: firstNonEmpty(label, "approver-api"),
+		Minutes: body.Minutes, Vault: body.Vault, Mode: body.Mode, Source: sourceAPI, Opener: firstNonEmpty(label, "approver-api"),
 		Machine: strings.TrimSpace(body.Machine), AgentID: strings.TrimSpace(body.AgentID),
 	})
 	switch {
@@ -616,8 +628,12 @@ func (h *Handler) handleWindowOpen(w http.ResponseWriter, r *http.Request) {
 		h.writeError(w, http.StatusServiceUnavailable, "audit_unavailable", openErrorText(err))
 	case errors.Is(err, errOwnerDisabled):
 		h.writeError(w, http.StatusForbidden, "owner_windows_off", "Phone windows are off or no vault is configured")
+	case errors.Is(err, errWriteDisabled):
+		h.writeError(w, http.StatusForbidden, "write_windows_off", "Write windows are disabled on this server")
 	case errors.Is(err, errUnknownVault), errors.Is(err, errNoVault):
 		h.writeError(w, http.StatusUnprocessableEntity, "unknown_vault", err.Error())
+	case errors.Is(err, errBadMode):
+		h.writeError(w, http.StatusUnprocessableEntity, "invalid_mode", "mode must be reads, writes, or reads_writes")
 	case errors.Is(err, errBadMinutes):
 		h.writeError(w, http.StatusUnprocessableEntity, "invalid_minutes",
 			fmt.Sprintf("minutes must be 0 (default) or between %d and %d", int(minWindow/time.Minute), int(h.ownerMax()/time.Minute)))

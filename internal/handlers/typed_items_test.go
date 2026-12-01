@@ -122,8 +122,8 @@ func TestCardReadNeedsPurposeAndItsOwnTap(t *testing.T) {
 		}
 		view := wh.h.toApprovalView(req)
 		for _, o := range view.Options {
-			if o.ID == "approve_window" {
-				t.Fatal("card reads must not offer a read window")
+			if o.ID == "approve_window" || o.ID == "approve_writes" || o.ID == "approve_read_write" {
+				t.Fatalf("card reads must not offer %s", o.ID)
 			}
 		}
 		if !strings.Contains(view.Summary, "Visa ending 1111") || !strings.Contains(view.Summary, "aa.com checkout") {
@@ -131,8 +131,9 @@ func TestCardReadNeedsPurposeAndItsOwnTap(t *testing.T) {
 		}
 
 		wh.tap("approve_window", resp.Token)
+		wh.tap("approve_read_write", resp.Token)
 		if wh.status(resp.Token) != models.StatusPending {
-			t.Fatal("approve_window approved a card read")
+			t.Fatal("window action approved a card read")
 		}
 		wh.tap("approve", resp.Token)
 		code, secret := wh.complete(resp.Token)
@@ -172,8 +173,9 @@ func TestCardWritesUseNativeFieldsAndNeverRideWindows(t *testing.T) {
 			t.Fatalf("card create code=%d body=%s: the write window must not cover card writes", code, body)
 		}
 		wh.tap("approve_writes", card.Token)
+		wh.tap("approve_read_write", card.Token)
 		if wh.status(card.Token) != models.StatusPending {
-			t.Fatal("approve_writes approved a card write")
+			t.Fatal("window action approved a card write")
 		}
 		wh.tap("approve", card.Token)
 		if code, body := wh.complete(card.Token); code != http.StatusOK {

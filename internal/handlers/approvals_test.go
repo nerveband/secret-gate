@@ -10,7 +10,9 @@ import (
 	"testing"
 	"time"
 
+	"github.com/nerveband/secret-gate/internal/autosession"
 	"github.com/nerveband/secret-gate/internal/models"
+	"github.com/nerveband/secret-gate/internal/writegrant"
 )
 
 func TestApproverAPIRequiresBearerToken(t *testing.T) {
@@ -154,5 +156,136 @@ func TestApproverAPIStreamListDecideAndRevokeWindow(t *testing.T) {
 		}
 	case <-time.After(2 * time.Second):
 		t.Fatal("timed out waiting for window.revoked event")
+	}
+}
+
+func TestApproverAPIReadWriteAndWritesOnly30MinWindowsAndRevoke(t *testing.T) {
+	wh := newWriteHarness(t, "Harmless Item", "Existing Prod")
+	wh.h.config.ApproverToken = "sg_approver_secret"
+	now := time.Date(2026, 12, 1, 18, 0, 0, 0, time.UTC)
+	wh.h.sessions = autosession.NewStoreWithClock(func() time.Time { return now })
+	wh.h.grants = writegrant.NewStoreWithClock(func() time.Time { return now })
+
+	apiCall := func(method, path, body string) *httptest.ResponseRecorder {
+		req := httptest.NewRequest(method, path, strings.NewReader(body))
+		req.Header.Set("Authorization", "Bearer sg_approver_secret")
+		rec := httptest.NewRecorder()
+		wh.h.HandleApprovals(rec, req)
+		return rec
+	}
+
+	// 1. Submit a read request and check that both new 30 min options appear on ApprovalView.
+	readReqBody := `{"secrets":[{"secret_name":"Harmless Item","vault":"AI Agents","fields":["notes"]}],"machine":"mac-server","reason":"test windows","context":{"paseo_agent_id":"agent-9"}}`
+	code, sub1, raw := wh.submit(readReqBody, agentAddr)
+	if code != http.StatusAccepted {
+		t.Fatalf("submit read code=%d raw=%s", code, raw)
+	}
+	req1, _ := wh.store.GetByToken(sub1.Token)
+	view1 := wh.h.toApprovalView(req1)
+	optLabels := map[string]string{}
+	for _, o := range view1.Options {
+		optLabels[o.ID] = o.Label
+	}
+	if optLabels["approve_writes"] != "Allow writes for 30 min" {
+		t.Fatalf("approve_writes option = %q, options = %+v", optLabels["approve_writes"], view1.Options)
+	}
+	if optLabels["approve_read_write"] != "Allow reads + writes for 30 min" {
+		t.Fatalf("approve_read_write option = %q, options = %+v", optLabels["approve_read_write"], view1.Options)
+	}
+
+	// 2. Approve with approve_writes (writes-only for 30 min): verify expiry ~30m, writes covered, reads NOT covered.
+	rec := apiCall(http.MethodPost, "/approvals/"+req1.ID+"/decide", `{"action":"approve_writes","approver":"ashraf"}`)
+	if rec.Code != http.StatusOK {
+		t.Fatalf("decide approve_writes code=%d body=%s", rec.Code, rec.Body.String())
+	}
+	var dec1 DecideResponse
+	if err := json.Unmarshal(rec.Body.Bytes(), &dec1); err != nil {
+		t.Fatal(err)
+	}
+	if dec1.Approval.WindowScope != models.WindowScopeWrites || dec1.Approval.WriteWindowID == "" {
+		t.Fatalf("dec1 = %+v", dec1.Approval)
+	}
+	exp1, err := time.Parse(time.RFC3339, dec1.Approval.WindowExpiresAt)
+	if err != nil || !exp1.Equal(now.Add(30*time.Minute)) {
+		t.Fatalf("writes-only expiry = %q (err=%v), want %s", dec1.Approval.WindowExpiresAt, err, now.Add(30*time.Minute).Format(time.RFC3339))
+	}
+	// A subsequent read must NOT be auto-approved by a writes-only window.
+	_, subReadWhileWriteOnly, _ := wh.submit(readReqBody, agentAddr)
+	if wh.status(subReadWhileWriteOnly.Token) != models.StatusPending {
+		t.Fatal("writes-only window auto-approved a read request")
+	}
+	// A subsequent create in scope MUST be auto-approved.
+	_, subCreate1, _ := wh.submit(writeBody("mac-server", "agent-9", "New Item A", "create", `{"note":"ok"}`), agentAddr)
+	if wh.status(subCreate1.Token) != models.StatusApproved {
+		t.Fatal("writes-only window did not auto-approve an in-scope create")
+	}
+	// Revoke the writes-only window and verify creates need a tap again.
+	rev1 := apiCall(http.MethodPost, "/approvals/windows/"+dec1.Approval.WriteWindowID+"/revoke", `{"approver":"ashraf"}`)
+	if rev1.Code != http.StatusOK {
+		t.Fatalf("revoke writes-only code=%d body=%s", rev1.Code, rev1.Body.String())
+	}
+	_, subCreateAfterRev, _ := wh.submit(writeBody("mac-server", "agent-9", "New Item B", "create", `{"note":"ok"}`), agentAddr)
+	if wh.status(subCreateAfterRev.Token) != models.StatusPending {
+		t.Fatal("revoked writes-only window still auto-approved a create")
+	}
+
+	// 3. Approve the pending write request with approve_read_write (reads + writes for 30 min).
+	reqRW, _ := wh.store.GetByToken(subCreateAfterRev.Token)
+	recRW := apiCall(http.MethodPost, "/approvals/"+reqRW.ID+"/decide", `{"action":"approve_read_write","approver":"ashraf"}`)
+	if recRW.Code != http.StatusOK {
+		t.Fatalf("decide approve_read_write code=%d body=%s", recRW.Code, recRW.Body.String())
+	}
+	var decRW DecideResponse
+	if err := json.Unmarshal(recRW.Body.Bytes(), &decRW); err != nil {
+		t.Fatal(err)
+	}
+	if decRW.Approval.WindowScope != models.WindowScopeReadsWrites || decRW.Approval.WriteWindowID == "" {
+		t.Fatalf("decRW = %+v", decRW.Approval)
+	}
+	expRW, err := time.Parse(time.RFC3339, decRW.Approval.WindowExpiresAt)
+	if err != nil || !expRW.Equal(now.Add(30*time.Minute)) {
+		t.Fatalf("reads+writes expiry = %q (err=%v), want %s", decRW.Approval.WindowExpiresAt, err, now.Add(30*time.Minute).Format(time.RFC3339))
+	}
+	// Both reads and in-scope creates are covered, while updates to existing items still require a tap.
+	_, subReadRW, _ := wh.submit(readReqBody, agentAddr)
+	if wh.status(subReadRW.Token) != models.StatusApproved {
+		t.Fatal("reads+writes window did not auto-approve a read")
+	}
+	_, subCreateRW, _ := wh.submit(writeBody("mac-server", "agent-9", "New Item C", "create", `{"note":"ok"}`), agentAddr)
+	if wh.status(subCreateRW.Token) != models.StatusApproved {
+		t.Fatal("reads+writes window did not auto-approve a create")
+	}
+	_, subUpdateExisting, _ := wh.submit(writeBody("mac-server", "agent-9", "Existing Prod", "update", `{"note":"overwrite"}`), agentAddr)
+	if wh.status(subUpdateExisting.Token) != models.StatusPending {
+		t.Fatal("reads+writes window must never auto-approve updates to existing items")
+	}
+	// Revoking the single window ID closes BOTH reads and writes together.
+	revRW := apiCall(http.MethodPost, "/approvals/windows/"+decRW.Approval.WriteWindowID+"/revoke", `{"approver":"ashraf"}`)
+	if revRW.Code != http.StatusOK || !strings.Contains(revRW.Body.String(), `"scope":"reads_writes"`) {
+		t.Fatalf("revoke reads+writes code=%d body=%s", revRW.Code, revRW.Body.String())
+	}
+	_, subReadAfterRev, _ := wh.submit(readReqBody, agentAddr)
+	if wh.status(subReadAfterRev.Token) != models.StatusPending {
+		t.Fatal("revoked reads+writes window still auto-approved reads")
+	}
+	_, subCreateAfterRWRev, _ := wh.submit(writeBody("mac-server", "agent-9", "New Item D", "create", `{"note":"ok"}`), agentAddr)
+	if wh.status(subCreateAfterRWRev.Token) != models.StatusPending {
+		t.Fatal("revoked reads+writes window still auto-approved writes")
+	}
+
+	// 4. Server-side expiry after 30 minutes closes BOTH reads and writes without manual revoke.
+	reqExp, _ := wh.store.GetByToken(subCreateAfterRWRev.Token)
+	recExp := apiCall(http.MethodPost, "/approvals/"+reqExp.ID+"/decide", `{"action":"approve_read_write","approver":"ashraf"}`)
+	if recExp.Code != http.StatusOK {
+		t.Fatalf("decide for expiry test code=%d body=%s", recExp.Code, recExp.Body.String())
+	}
+	now = now.Add(30 * time.Minute)
+	_, subReadExpired, _ := wh.submit(readReqBody, agentAddr)
+	if wh.status(subReadExpired.Token) != models.StatusPending {
+		t.Fatal("expired reads+writes window still auto-approved reads")
+	}
+	_, subCreateExpired, _ := wh.submit(writeBody("mac-server", "agent-9", "New Item E", "create", `{"note":"ok"}`), agentAddr)
+	if wh.status(subCreateExpired.Token) != models.StatusPending {
+		t.Fatal("expired reads+writes window still auto-approved writes")
 	}
 }

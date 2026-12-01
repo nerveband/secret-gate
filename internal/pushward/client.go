@@ -134,7 +134,7 @@ func ActivitySlug(requestID string) string {
 }
 
 // SendApprovalRequest creates and starts an approval Live Activity on PushWard.
-func (c *Client) SendApprovalRequest(req *models.ApprovalRequest, windowTTL time.Duration) (string, error) {
+func (c *Client) SendApprovalRequest(req *models.ApprovalRequest, ttls models.WindowTTLs) (string, error) {
 	slug := ActivitySlug(req.ID)
 	dismissal := 300
 	createBody := activityCreateRequest{
@@ -147,21 +147,21 @@ func (c *Client) SendApprovalRequest(req *models.ApprovalRequest, windowTTL time
 	if err := c.doJSON(context.Background(), http.MethodPost, "/activities", "application/json", createBody, nil); err != nil {
 		return "", fmt.Errorf("creating PushWard activity: %w", err)
 	}
-	if err := c.patchApproval(req, slug, windowTTL, "default"); err != nil {
+	if err := c.patchApproval(req, slug, ttls, "default"); err != nil {
 		return "", err
 	}
 	return slug, nil
 }
 
 // UpdateApprovalRequest refreshes a running approval Live Activity when a pending request is renewed.
-func (c *Client) UpdateApprovalRequest(slug string, req *models.ApprovalRequest, windowTTL time.Duration) error {
+func (c *Client) UpdateApprovalRequest(slug string, req *models.ApprovalRequest, ttls models.WindowTTLs) error {
 	if slug == "" {
 		slug = ActivitySlug(req.ID)
 	}
-	return c.patchApproval(req, slug, windowTTL, "")
+	return c.patchApproval(req, slug, ttls, "")
 }
 
-func (c *Client) patchApproval(req *models.ApprovalRequest, slug string, windowTTL time.Duration, sound string) error {
+func (c *Client) patchApproval(req *models.ApprovalRequest, slug string, ttls models.WindowTTLs, sound string) error {
 	accent := "blue"
 	icon := "key.fill"
 	if req.IsWrite() {
@@ -179,7 +179,7 @@ func (c *Client) patchApproval(req *models.ApprovalRequest, slug string, windowT
 			Icon:        icon,
 			AccentColor: accent,
 			Details:     approvalDetails(req),
-			Options:     approvalOptions(req, windowTTL),
+			Options:     approvalOptions(req, ttls),
 			EndDate:     req.ExpiresAt.Unix(),
 			OnExpire:    "none",
 		},
@@ -342,6 +342,20 @@ func (c *Client) SendWindowRevoked(window writegrant.Window, revoker string, dro
 	return c.sendNotification(title, window.Scope.Vault, body, "active", "")
 }
 
+// SendReadWindowRevoked confirms that a read window was closed.
+func (c *Client) SendReadWindowRevoked(windowID, revoker string) error {
+	title := "🛑 Read window revoked"
+	body := fmt.Sprintf("Revoked by %s (window %s).", revoker, windowID)
+	return c.sendNotification(title, "", body, "active", "")
+}
+
+// SendReadWriteWindowRevoked confirms that a reads + writes window was closed.
+func (c *Client) SendReadWriteWindowRevoked(window writegrant.Window, revoker string, dropped int) error {
+	title := "🛑 Reads + writes window revoked"
+	body := fmt.Sprintf("Revoked by %s for vault %q (%d follow-up grants removed).", revoker, window.Scope.Vault, dropped)
+	return c.sendNotification(title, window.Scope.Vault, body, "active", "")
+}
+
 // SendAudit sends an owner window or settings alert. level is passive,
 // active, or time-sensitive.
 func (c *Client) SendAudit(title, subtitle, body, level string) error {
@@ -494,7 +508,7 @@ func sealPlaintextWithNonce(keyHex string, nonce, plaintext []byte) (string, err
 	return envelope, nil
 }
 
-func approvalOptions(req *models.ApprovalRequest, windowTTL time.Duration) []activityOption {
+func approvalOptions(req *models.ApprovalRequest, ttls models.WindowTTLs) []activityOption {
 	deny := activityOption{ID: "deny", Title: "Deny", Style: "destructive", Icon: "xmark.circle.fill"}
 	if req.AwaitingOwner() {
 		// Values are typed on the entry page linked from Telegram.
@@ -507,24 +521,52 @@ func approvalOptions(req *models.ApprovalRequest, windowTTL time.Duration) []act
 		}
 		return []activityOption{{ID: "approve", Title: title, Style: "primary", Icon: "checkmark.circle.fill"}, deny}
 	}
-	if !req.IsWrite() && windowTTL > 0 {
-		return []activityOption{
-			{ID: "approve", Title: "Approve", Style: "primary", Icon: "checkmark.circle.fill"},
-			{ID: "approve_window", Title: truncateRunes("Approve "+formatDuration(windowTTL), 24), Style: "secondary", Icon: "clock.fill"},
-			{ID: "deny", Title: "Deny", Style: "destructive", Icon: "xmark.circle.fill"},
+	// PushWard's approval template allows at most 4 options (max 24 chars each).
+	opts := []activityOption{{ID: "approve", Title: "Approve", Style: "primary", Icon: "checkmark.circle.fill"}}
+	if !req.IsWrite() {
+		if ttls.Read > 0 {
+			opts = append(opts, activityOption{
+				ID:    "approve_window",
+				Title: truncateRunes("Allow reads "+formatDuration(ttls.Read), 24),
+				Style: "secondary",
+				Icon:  "clock.fill",
+			})
+		}
+		if rw := ttls.ReadWrite(); rw > 0 {
+			opts = append(opts, activityOption{
+				ID:    "approve_read_write",
+				Title: truncateRunes("Reads + writes "+formatDuration(rw), 24),
+				Style: "secondary",
+				Icon:  "clock.badge.checkmark",
+			})
+		} else if ttls.Write > 0 {
+			opts = append(opts, activityOption{
+				ID:    "approve_writes",
+				Title: truncateRunes("Allow writes "+formatDuration(ttls.Write), 24),
+				Style: "secondary",
+				Icon:  "clock.badge.checkmark",
+			})
+		}
+	} else {
+		if ttls.Write > 0 {
+			opts = append(opts, activityOption{
+				ID:    "approve_writes",
+				Title: truncateRunes("Allow writes "+formatDuration(ttls.Write), 24),
+				Style: "secondary",
+				Icon:  "clock.badge.checkmark",
+			})
+		}
+		if rw := ttls.ReadWrite(); rw > 0 {
+			opts = append(opts, activityOption{
+				ID:    "approve_read_write",
+				Title: truncateRunes("Reads + writes "+formatDuration(rw), 24),
+				Style: "secondary",
+				Icon:  "lock.open.fill",
+			})
 		}
 	}
-	if windowTTL > 0 {
-		return []activityOption{
-			{ID: "approve", Title: "Approve", Style: "primary", Icon: "checkmark.circle.fill"},
-			{ID: "approve_writes", Title: truncateRunes("Approve + "+formatDuration(windowTTL), 24), Style: "secondary", Icon: "clock.badge.checkmark"},
-			{ID: "deny", Title: "Deny", Style: "destructive", Icon: "xmark.circle.fill"},
-		}
-	}
-	return []activityOption{
-		{ID: "approve", Title: "Approve", Style: "primary"},
-		{ID: "deny", Title: "Deny", Style: "destructive"},
-	}
+	opts = append(opts, deny)
+	return opts
 }
 
 func approvalDetails(req *models.ApprovalRequest) []activityDetail {

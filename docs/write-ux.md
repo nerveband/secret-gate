@@ -81,13 +81,13 @@ container restart.
   first unwritten item instead of creating duplicates. Server wire format:
   `mutations[]` with a top-level `vault` and no `secret_name`, so an older
   server rejects it instead of reading it as a read request.
-- **Write window.** Write approvals show `✅ Approve once`,
-  `✅ Approve + writes 15m`, `❌ Deny`. The window approves new items
-  (creates) from the same machine, requester IP, Paseo agent ID, and vault.
+- **Write window and combined reads + writes window.** Write approvals show `✅ Approve once`,
+  `✅ Allow writes for 30 min`, `✅ Allow reads + writes for 30 min`, and `❌ Deny` (and read approvals also offer the writes and reads + writes options alongside reads). The write window approves new items
+  (creates) from the same machine, requester IP, Paseo agent ID, and vault for `WRITE_WINDOW_TTL` (default 30 min).
   Updates are covered only for items written under the window (via the
-  follow-up rule). Each covered write posts "✅ Auto-approved write" with the
-  item, field labels, scope, and a `🛑 Revoke write window` button. Revoking
-  also removes follow-up grants that came from the window. The read window
+  follow-up rule). A reads + writes window opens both the read window and the scoped write window with one shared ID and expiry time so revoking it closes both together. Each covered write posts "✅ Auto-approved write" with the
+  item, field labels, scope, and a revoke button. Revoking
+  also removes follow-up grants that came from the window. A read-only window
   never covers writes.
 - **Same-item follow-up.** After a tapped or window-approved write completes,
   the same requester may update those items for `WRITE_FOLLOWUP_TTL` (15 min)
@@ -127,7 +127,7 @@ with `write batch`.
 |---|---|---|
 | `WRITE_REQUEST_TTL` | `1h` | Pending write lifetime |
 | `WRITE_REMINDER_BEFORE` | `10m` | Reminder lead time; `0` disables |
-| `WRITE_WINDOW_TTL` | `15m` | Write window length; `0` hides the button |
+| `WRITE_WINDOW_TTL` | `30m` | Write window length (also caps combined reads + writes windows); `0` hides write window options |
 | `WRITE_FOLLOWUP_TTL` | `15m` | Same-item follow-up length; `0` disables |
 
 Grants and windows live in server memory only and end on restart.

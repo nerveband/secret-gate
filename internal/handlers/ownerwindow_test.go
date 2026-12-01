@@ -538,7 +538,7 @@ func TestAlertsOffFallsBackToTelegramWhenPushWardFails(t *testing.T) {
 
 type failingPushWard struct{ fakePushWard }
 
-func (f *failingPushWard) SendApprovalRequest(*models.ApprovalRequest, time.Duration) (string, error) {
+func (f *failingPushWard) SendApprovalRequest(*models.ApprovalRequest, models.WindowTTLs) (string, error) {
 	return "", errors.New("pushward down")
 }
 
@@ -552,13 +552,21 @@ func TestTapWindowsOffHidesTheButtonsAndRefusesTheActions(t *testing.T) {
 		t.Fatal("turning tap windows off must end any open tap window")
 	}
 	_, resp := oh.read("Wifi", "password")
-	if oh.tg.sentWindow != 0 {
-		t.Fatalf("approval card still offers a window of %s", oh.tg.sentWindow)
+	if oh.tg.sentWindows.Read != 0 || oh.tg.sentWindows.Write != 0 {
+		t.Fatalf("approval card still offers windows: %+v", oh.tg.sentWindows)
 	}
 	req := oh.request(resp.Token)
 	oh.press("approve_window:"+req.ID, 55)
 	if oh.request(resp.Token).Status != models.StatusPending {
 		t.Fatal("approve_window must be refused while tap windows are off")
+	}
+	oh.press("approve_writes:"+req.ID, 55)
+	if oh.request(resp.Token).Status != models.StatusPending {
+		t.Fatal("approve_writes must be refused while tap windows are off")
+	}
+	oh.press("approve_read_write:"+req.ID, 55)
+	if oh.request(resp.Token).Status != models.StatusPending {
+		t.Fatal("approve_read_write must be refused while tap windows are off")
 	}
 	oh.h.HandleTelegramAction("cb", "approve_window:"+req.ID, "pushward")
 	if oh.request(resp.Token).Status != models.StatusPending {
@@ -810,5 +818,90 @@ func TestAuditFileRecordsTheWindowLifecycleWithoutValues(t *testing.T) {
 		if strings.Contains(text, leaked) {
 			t.Fatalf("a secret value reached the audit file: %s", leaked)
 		}
+	}
+}
+
+func TestOwnerWindowWriteAndReadWriteModesOnPanelAndAPI(t *testing.T) {
+	oh := newOwnerHarness(t)
+	oh.h.config.OpenerTokenSHA256 = digestOf("opener-secret")
+	oh.addItem("Deploy key", "API_CREDENTIAL", nil, map[string]string{"credential": "TOPSECRET"})
+	oh.addItem("Existing item", "SECURE_NOTE", nil, map[string]string{"note": "old"})
+
+	// Panel exposes reads, writes, and reads + writes 30-min options.
+	oh.say("/panel")
+	panel := oh.ctl.last()
+	var cbs []string
+	for _, row := range panel.kb.InlineKeyboard {
+		for _, b := range row {
+			cbs = append(cbs, b.CallbackData)
+		}
+	}
+	for _, want := range []string{"ow_open:0", "ow_open:writes:0", "ow_open:reads_writes:0", "ow_closeall:x"} {
+		found := false
+		for _, cb := range cbs {
+			if cb == want {
+				found = true
+				break
+			}
+		}
+		if !found {
+			t.Fatalf("panel missing %s: %v", want, cbs)
+		}
+	}
+
+	// Open a writes-only owner window via /panel button + confirm card.
+	oh.press("ow_open:writes:0", panel.id)
+	confirm := oh.ctl.last()
+	if !strings.Contains(confirm.text, "Open a write window?") || !strings.Contains(confirm.text, "30 min") {
+		t.Fatalf("writes confirm card = %q", confirm.text)
+	}
+	oh.press(confirm.kb.InlineKeyboard[0][0].CallbackData, confirm.id)
+	openWins := oh.h.owner.List()
+	if len(openWins) != 1 || openWins[0].Mode != ownerwindow.ModeWrites {
+		t.Fatalf("open windows = %+v", openWins)
+	}
+	// Reads must stay pending; creates are auto-approved; updates to existing items stay pending.
+	_, readResp := oh.read("Deploy key", "credential")
+	if oh.request(readResp.Token).Status != models.StatusPending {
+		t.Fatal("writes-only owner window covered a read")
+	}
+	_, createResp, _ := oh.submit(writeBody("m", "a", "Fresh item", "create", `{"note":"v1"}`), agentAddr)
+	if oh.request(createResp.Token).Status != models.StatusApproved {
+		t.Fatal("writes-only owner window did not cover a new item create")
+	}
+	_, updResp, _ := oh.submit(writeBody("m", "a", "Existing item", "update", `{"note":"v2"}`), agentAddr)
+	if oh.request(updResp.Token).Status != models.StatusPending {
+		t.Fatal("writes-only owner window covered an update to an existing item")
+	}
+	// Close via /close.
+	oh.say("/close")
+	if len(oh.h.owner.List()) != 0 {
+		t.Fatal("/close did not close writes-only owner window")
+	}
+
+	// Open a reads + writes owner window via API.
+	rec := oh.api(http.MethodPost, "/approvals/windows", "opener-secret", `{"mode":"reads_writes","minutes":30,"approver":"owner"}`)
+	if rec.Code != http.StatusCreated {
+		t.Fatalf("open reads_writes via API = %d %s", rec.Code, rec.Body.String())
+	}
+	var opened struct {
+		Window WindowInfo `json:"window"`
+	}
+	_ = json.Unmarshal(rec.Body.Bytes(), &opened)
+	if opened.Window.Mode != ownerwindow.ModeReadsWrites {
+		t.Fatalf("API window mode = %q, want reads_writes", opened.Window.Mode)
+	}
+	_, readRW := oh.read("Deploy key", "credential")
+	if oh.request(readRW.Token).Status != models.StatusApproved {
+		t.Fatal("reads_writes owner window did not cover a read")
+	}
+	_, createRW, _ := oh.submit(writeBody("m", "a", "Another item", "create", `{"note":"v1"}`), agentAddr)
+	if oh.request(createRW.Token).Status != models.StatusApproved {
+		t.Fatal("reads_writes owner window did not cover a create")
+	}
+	// Revoke via API.
+	rev := oh.api(http.MethodPost, "/approvals/windows/"+opened.Window.ID+"/revoke", "opener-secret", `{"approver":"owner"}`)
+	if rev.Code != http.StatusOK || len(oh.h.owner.List()) != 0 {
+		t.Fatalf("revoke = %d %s", rev.Code, rev.Body.String())
 	}
 }

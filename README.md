@@ -47,13 +47,13 @@ Configure at least one. They can run together.
 | PushWard | A Live Activity on the iOS Lock Screen and Dynamic Island | `PUSHWARD_API_KEY` |
 | HTTP Approver API | Your own app or gateway lists requests, streams events over SSE, and posts decisions, authenticated with a bearer token. It returns metadata only, never secret values | `SECRET_GATE_APPROVER_TOKEN` |
 
-Each channel offers approve once, a time-boxed window (a read window for reads, a write window for writes), and deny. Card reads, card writes, and writes where you type the values always need a tap on that request. Telegram and PushWard poll their services, so neither needs an inbound webhook. See [docs/approver-api.md](docs/approver-api.md) for the HTTP API.
+Each channel offers approve once, time-boxed windows (reads for 30 min, writes for 30 min, or reads + writes for 30 min), and deny. Card reads, card writes, and writes where you type the values always need a tap on that request. Telegram and PushWard poll their services, so neither needs an inbound webhook. See [docs/approver-api.md](docs/approver-api.md) for the HTTP API.
 
 ### Open a window yourself, and use Telegram only for control
 
 Telegram can also be your remote control while PushWard (or silent Telegram) delivers the notifications:
 
-- **Owner windows.** `/open` (or a pinned panel button) plus a confirm tap opens a 30-minute read window before any agent asks. It covers the items in your configured vault (no tagging needed), never Secret Gate's own credentials, cards, passkeys, or files, and releases values to commands, never to the model. `/close` ends it. See [docs/owner-window.md](docs/owner-window.md).
+- **Owner windows.** `/open` (or a pinned panel button) plus a confirm tap opens a 30-minute window for reads, writes, or reads + writes before any agent asks. It covers the items in your configured vault (no tagging needed; writes cover new items only, never overwriting existing items), never Secret Gate's own credentials, cards, passkeys, or files, and read values go to commands, never to the model. `/close` ends every open window. See [docs/owner-window.md](docs/owner-window.md).
 - **Alert modes.** `/settings` switches Telegram alerts between on, silent, and off. With alerts off, approval cards go to PushWard only, and approvals tapped in Telegram (or listed with `/pending`) still work.
 - **Only you.** Telegram taps and commands are accepted only from `TELEGRAM_APPROVER_USER_ID` (default: your private chat id) in the configured chat.
 
@@ -140,7 +140,7 @@ At least one approval channel is required: Telegram (both variables), PushWard, 
 | `AUTO_APPROVE_TTL` | No | `30m` | Length of a read approval window |
 | `WRITE_REQUEST_TTL` | No | `1h` | How long a write request waits for a decision |
 | `WRITE_REMINDER_BEFORE` | No | `10m` | When to remind the approver about a pending write; `0` disables it |
-| `WRITE_WINDOW_TTL` | No | `15m` | Length of the "Approve + writes" window; `0` hides the option |
+| `WRITE_WINDOW_TTL` | No | `30m` | Length of the "Allow writes" window (and cap for "Allow reads + writes"); `0` hides write window options |
 | `WRITE_FOLLOWUP_TTL` | No | `15m` | How long the same requester may update an item it just wrote without a new approval; `0` disables it |
 | `OP_SERVICE_ACCOUNT_TOKEN` | No | unset | 1Password service account token used only to attach files (Connect has no upload endpoint). Needs read and write access to the target vaults. Without it, writes with files are refused before approval |
 | `TELEGRAM_APPROVER_USER_ID` | No | the private `TELEGRAM_CHAT_ID` | Telegram user whose taps and commands are obeyed; required when the chat is a group |
@@ -219,7 +219,7 @@ echo '{"items":[{"item":"Play key","operation":"create","fields":{"credential":"
   | secret-gate write batch --vault "AI Agents" --reason "store release credentials" --stdin
 ```
 
-Write approvals offer `Approve once`, `Approve + writes 15m`,
+Write approvals offer `Approve once`, `Allow writes for 30 min`, `Allow reads + writes for 30 min`,
 and `Deny`. Pending writes wait up to an hour, get one reminder ten minutes
 before expiry, and the message changes to "Expired" when the request lapses.
 See [docs/write-ux.md](docs/write-ux.md) for what each approval covers.
@@ -487,8 +487,8 @@ secret-gate daemon stop             # Stop the daemon
 | `GET` | `/secret/{token}` | Token | Retrieve the approved secret (one-time use) |
 | `GET` | `/approvals` | Bearer `SECRET_GATE_APPROVER_TOKEN` | List pending approval requests (metadata only, never secret values) |
 | `GET` | `/approvals/events` | Bearer `SECRET_GATE_APPROVER_TOKEN` | Real-time SSE stream of approval lifecycle events (`snapshot`, `approval.created`, `approval.approved`, `approval.denied`, `approval.expired`, `window.revoked`) |
-| `POST` | `/approvals/{id}/decide` | Bearer `SECRET_GATE_APPROVER_TOKEN` | Approve (`approve`, `approve_window`, `approve_writes`) or `deny` a pending request from an external app |
-| `POST` | `/approvals/windows/{id}/revoke` | Bearer `SECRET_GATE_APPROVER_TOKEN` | Revoke an active write auto-approval window |
+| `POST` | `/approvals/{id}/decide` | Bearer `SECRET_GATE_APPROVER_TOKEN` | Approve (`approve`, `approve_window`, `approve_writes`, `approve_read_write`) or `deny` a pending request from an external app |
+| `POST` | `/approvals/windows/{id}/revoke` | Bearer `SECRET_GATE_APPROVER_TOKEN` | Revoke an active owner or tap approval window (reads, writes, or reads + writes) |
 | `GET` | `/client/{os}/{arch}` | None | Download the pre-compiled client binary (linux/darwin, amd64/arm64) |
 | `GET` | `/health` | None | Health check |
 | `GET` | `/openapi.json` | None | Full OpenAPI 3.0 specification |
@@ -502,14 +502,14 @@ For detailed request/response schemas, see the OpenAPI spec at `/openapi.json` o
 - **Approval-gated writes.** Create and update values stay in server memory while pending, are left out of approval messages and logs, are sent to 1Password only after approval, and are dropped from memory once written, denied, or expired. The approver sees item names and field labels so they know what is being stored. Attached files follow the same rules; approvers see file names and sizes only.
 - **Attachments stay out of model context.** Attachment content is released only when the request names it (`file:<name>`), is cached in daemon memory like other values, is never returned by `item read` or `read_item_fields`, and reaches commands as a mode-`0600` temporary file that is deleted afterwards, or on stdin.
 - **Passkeys are held, not printed.** Passkey keys go only from the daemon to a loopback DevTools endpoint and the tab's virtual authenticator, which is removed on release or after the hold time. Anything else with DevTools access to the same browser could read a loaded key, so the browser endpoint must be trusted like the agent itself.
-- **Scoped write grants.** A read window never covers a write. A write is approved by a tap, by an "Approve + writes" window (new items only, same machine, requester IP, Paseo agent ID, and vault, revocable from Telegram or the HTTP API), or by a same-item follow-up grant (updates to an item that requester just wrote). Each auto-approved write posts an audit message, and the write falls back to a normal approval if that message cannot be sent. Grants are in memory and end on server restart. See [docs/write-ux.md](docs/write-ux.md).
+- **Scoped write grants.** A read-only window never covers a write. A write is approved by a tap, by an "Allow writes for 30 min" or "Allow reads + writes for 30 min" window (new items only, same machine, requester IP, Paseo agent ID, and vault, revocable from Telegram or the HTTP API), by a write-capable owner window, or by a same-item follow-up grant (updates to an item that requester just wrote). Each auto-approved write posts an audit message, and the write falls back to a normal approval if that message cannot be sent. Grants are in memory and end on server restart. See [docs/write-ux.md](docs/write-ux.md).
 - **Unix socket IPC.** The daemon listens on a Unix socket with `0600` permissions, accessible only to the owning user.
 - **SSH agent integration.** SSH keys are added to ssh-agent with a TTL that matches the cache expiry, so they are automatically removed.
-- **Human approval gate.** Every secret access needs a decision from Telegram, PushWard, or the HTTP Approver API. The optional read window approves all read requests until it expires; it lives in memory and ends on server restart.
+- **Human approval gate.** Every secret access needs a decision from Telegram, PushWard, or the HTTP Approver API. Timed approval windows (reads, writes, or reads + writes) expire server-side, are revocable at any time, live in memory only, and end on server restart.
 - **Card values stay in the process.** Card numbers, CVVs, and PINs reach only `exec` and `browser fill` (which types them into https pages only), are never returned by `item read` or `read_item_fields`, and leave the cache after 15 minutes.
 - **One-time tokens.** Secret retrieval tokens can only be used once. A second fetch returns an error.
 - **Configurable TTL.** Read requests expire after `REQUEST_TTL` (default 15 minutes) and writes after `WRITE_REQUEST_TTL` (default 1 hour).
-- **Configurable approval windows.** `AUTO_APPROVE_TTL` sets how long a read window stays open (default: 30 minutes).
+- **Configurable approval windows.** `AUTO_APPROVE_TTL` sets how long a read window stays open (default: 30 minutes) and `WRITE_WINDOW_TTL` sets how long a write window stays open (default: 30 minutes). Combined reads + writes windows use the shorter of the two (default: 30 minutes).
 
 ## Contributing
 

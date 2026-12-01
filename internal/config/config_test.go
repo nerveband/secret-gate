@@ -5,6 +5,7 @@ import (
 	"encoding/hex"
 	"strings"
 	"testing"
+	"time"
 )
 
 func valid() *Config {
@@ -71,5 +72,24 @@ func TestTokenMatchesPlainOrDigestAndNeverEmpty(t *testing.T) {
 		if TokenMatches(c.token, c.plain, c.digest) {
 			t.Errorf("TokenMatches(%q, %q, %q) should be false", c.token, c.plain, c.digest)
 		}
+	}
+}
+
+func TestDefaultWindowTTLsAre30Minutes(t *testing.T) {
+	t.Setenv("AUTO_APPROVE_TTL", "")
+	t.Setenv("WRITE_WINDOW_TTL", "")
+	t.Setenv("OWNER_WINDOW_TTL", "")
+	cfg, err := Load()
+	if err != nil {
+		t.Fatalf("Load: %v", err)
+	}
+	if cfg.AutoApproveTTL != 30*time.Minute {
+		t.Errorf("AutoApproveTTL = %s, want 30m", cfg.AutoApproveTTL)
+	}
+	if cfg.WriteWindowTTL != 30*time.Minute {
+		t.Errorf("WriteWindowTTL = %s, want 30m", cfg.WriteWindowTTL)
+	}
+	if cfg.OwnerWindowTTL != 30*time.Minute {
+		t.Errorf("OwnerWindowTTL = %s, want 30m", cfg.OwnerWindowTTL)
 	}
 }

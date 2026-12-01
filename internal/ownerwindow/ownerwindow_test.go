@@ -241,6 +241,67 @@ func TestRevokeClosesTheWindowAndReportsEarlyClose(t *testing.T) {
 	}
 }
 
+func TestWriteAndReadWriteModesEnforceScopeAndExpiry(t *testing.T) {
+	// Writes-only window covers creates in its vault, never reads or updates or sensitive items.
+	s, c := newTestStore()
+	w, err := s.Open(OpenParams{Vault: "AI Agents", Mode: ModeWrites, Source: "test", Opener: "owner", TTL: 30 * time.Minute, MaxRequests: 5, MaxItems: 5}, limits)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if w.AllowsReads() || !w.AllowsWrites() {
+		t.Fatalf("writes mode flags: reads=%v writes=%v", w.AllowsReads(), w.AllowsWrites())
+	}
+	if readRes := take(s, "Deploy key"); readRes.Covered || readRes.Reason != ReasonMode {
+		t.Fatalf("writes-only window covered a read: %+v", readRes)
+	}
+	createItem := Item{Vault: "AI Agents", Title: "New API key", Category: "API_CREDENTIAL", Operation: "create", FieldLabels: []string{"credential"}}
+	if res := s.Take(TakeRequest{Items: []Item{createItem}, Write: true, Policy: policy(t)}); !res.Covered {
+		t.Fatalf("writes-only window did not cover create: %+v", res)
+	}
+	updateItem := Item{Vault: "AI Agents", Title: "Existing", Category: "API_CREDENTIAL", Operation: "update", FieldLabels: []string{"credential"}}
+	if res := s.Take(TakeRequest{Items: []Item{updateItem}, Write: true, Policy: policy(t)}); res.Covered || res.Reason != ReasonUpdateNotCovered {
+		t.Fatalf("writes-only window covered an update: %+v", res)
+	}
+	cardItem := Item{Vault: "AI Agents", Title: "Visa", Category: "CREDIT_CARD", Operation: "create", FieldLabels: []string{"number"}}
+	if res := s.Take(TakeRequest{Items: []Item{cardItem}, Write: true, Policy: policy(t)}); res.Covered || res.Reason != ReasonCategory {
+		t.Fatalf("writes-only window covered a card create: %+v", res)
+	}
+	gateItem := Item{Vault: "AI Agents", Title: "Secret Gate Token", Category: "API_CREDENTIAL", Operation: "create", FieldLabels: []string{"credential"}}
+	if res := s.Take(TakeRequest{Items: []Item{gateItem}, Write: true, Policy: policy(t)}); res.Covered || res.Reason != ReasonControlPlane {
+		t.Fatalf("writes-only window covered a control-plane title: %+v", res)
+	}
+	c.Advance(31 * time.Minute)
+	if res := s.Take(TakeRequest{Items: []Item{createItem}, Write: true, Policy: policy(t)}); res.Covered {
+		t.Fatal("expired writes-only window still covered a write")
+	}
+
+	// Reads + writes window covers both reads and creates, still excluding updates and sensitive items.
+	s2, c2 := newTestStore()
+	rw, err := s2.Open(OpenParams{Vault: "AI Agents", Mode: ModeReadsWrites, Source: "test", Opener: "owner", TTL: 30 * time.Minute, MaxRequests: 5, MaxItems: 5}, limits)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if !rw.AllowsReads() || !rw.AllowsWrites() {
+		t.Fatalf("reads_writes mode flags: reads=%v writes=%v", rw.AllowsReads(), rw.AllowsWrites())
+	}
+	if res := take(s2, "Deploy key"); !res.Covered {
+		t.Fatalf("reads_writes window did not cover read: %+v", res)
+	}
+	if res := s2.Take(TakeRequest{Items: []Item{createItem}, Write: true, Policy: policy(t)}); !res.Covered {
+		t.Fatalf("reads_writes window did not cover create: %+v", res)
+	}
+	if res := s2.Take(TakeRequest{Items: []Item{updateItem}, Write: true, Policy: policy(t)}); res.Covered || res.Reason != ReasonUpdateNotCovered {
+		t.Fatalf("reads_writes window covered update: %+v", res)
+	}
+	c2.Advance(31 * time.Minute)
+	if res := take(s2, "Deploy key"); res.Covered {
+		t.Fatal("expired reads_writes window still covered a read")
+	}
+	if res := s2.Take(TakeRequest{Items: []Item{createItem}, Write: true, Policy: policy(t)}); res.Covered {
+		t.Fatal("expired reads_writes window still covered a write")
+	}
+}
+
 func TestOpenLimits(t *testing.T) {
 	s, c := newTestStore()
 	if _, err := s.Open(OpenParams{Vault: "V", TTL: 3 * time.Hour}, limits); !errors.Is(err, ErrBadLength) {

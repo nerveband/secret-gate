@@ -63,7 +63,7 @@ type Config struct {
 
 	// Write approval settings
 	WriteRequestTTL     time.Duration // how long a write request waits for a tap
-	WriteWindowTTL      time.Duration // "Approve + writes" window length; 0 hides the button
+	WriteWindowTTL      time.Duration // "Allow writes" window length; 0 hides write window options
 	WriteFollowUpTTL    time.Duration // same-requester updates to just-written items; 0 disables
 	WriteReminderBefore time.Duration // reminder lead time before a write expires; 0 disables
 
@@ -91,8 +91,10 @@ type Config struct {
 	WebhookBaseURL string
 }
 
-// Defaults for owner windows.
+// Defaults for approval and owner windows.
 const (
+	DefaultAutoApproveTTL         = 30 * time.Minute
+	DefaultWriteWindowTTL         = 30 * time.Minute
 	DefaultOwnerWindowTTL         = 30 * time.Minute
 	DefaultOwnerWindowMax         = 60 * time.Minute
 	DefaultOwnerWindowMaxRequests = 30
@@ -120,11 +122,11 @@ func Load() (*Config, error) {
 		WebhookBaseURL:        os.Getenv("WEBHOOK_BASE_URL"),
 		RequestTTL:            getDurationDefault("REQUEST_TTL", 15*time.Minute),
 		CleanupInterval:       getDurationDefault("CLEANUP_INTERVAL", 5*time.Minute),
-		AutoApproveTTL:        getDurationDefault("AUTO_APPROVE_TTL", 30*time.Minute),
+		AutoApproveTTL:        getDurationDefault("AUTO_APPROVE_TTL", DefaultAutoApproveTTL),
 		LongPollMaxWait:       getDurationDefault("LONG_POLL_MAX_WAIT", 25*time.Second),
 
 		WriteRequestTTL:     getDurationDefault("WRITE_REQUEST_TTL", time.Hour),
-		WriteWindowTTL:      getDurationDefault("WRITE_WINDOW_TTL", 15*time.Minute),
+		WriteWindowTTL:      getDurationDefault("WRITE_WINDOW_TTL", DefaultWriteWindowTTL),
 		WriteFollowUpTTL:    getDurationDefault("WRITE_FOLLOWUP_TTL", 15*time.Minute),
 		WriteReminderBefore: getDurationDefault("WRITE_REMINDER_BEFORE", 10*time.Minute),
 

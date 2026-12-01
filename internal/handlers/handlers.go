@@ -29,30 +29,36 @@ import (
 )
 
 type telegramClient interface {
-	SendApprovalRequest(*models.ApprovalRequest, string, time.Duration) (int, error)
+	SendApprovalRequest(*models.ApprovalRequest, string, models.WindowTTLs) (int, error)
 	SendAutoApprovedNotification(*models.ApprovalRequest, string, time.Time) error
-	UpdateApprovalRequest(int, *models.ApprovalRequest, time.Duration) error
+	UpdateApprovalRequest(int, *models.ApprovalRequest, models.WindowTTLs) error
 	AnswerCallbackQuery(string, string) error
 	UpdateMessageApproved(int, *models.ApprovalRequest, string) error
 	UpdateMessageDenied(int, *models.ApprovalRequest, string) error
+	UpdateMessageApprovedReadWindow(int, *models.ApprovalRequest, string, string, time.Time) error
 	UpdateMessageApprovedWriteWindow(int, *models.ApprovalRequest, string, writegrant.Window) error
+	UpdateMessageApprovedReadWriteWindow(int, *models.ApprovalRequest, string, writegrant.Window) error
 	UpdateMessageExpired(int, *models.ApprovalRequest) error
 	SendWriteAutoApproved(*models.ApprovalRequest, writegrant.Match) error
 	SendReminder(*models.ApprovalRequest) error
 	SendWindowRevoked(writegrant.Window, string, int) error
+	SendReadWindowRevoked(string, string) error
+	SendReadWriteWindowRevoked(writegrant.Window, string, int) error
 	SendWriteBlocked(*models.ApprovalRequest, string) error
 }
 
 // PushWardClient sends approval Live Activities and E2E-encrypted audit notifications.
 type PushWardClient interface {
-	SendApprovalRequest(req *models.ApprovalRequest, windowTTL time.Duration) (string, error)
-	UpdateApprovalRequest(slug string, req *models.ApprovalRequest, windowTTL time.Duration) error
+	SendApprovalRequest(req *models.ApprovalRequest, ttls models.WindowTTLs) (string, error)
+	UpdateApprovalRequest(slug string, req *models.ApprovalRequest, ttls models.WindowTTLs) error
 	WatchApproval(req *models.ApprovalRequest, slug string, onAnswer func(data, approver string))
 	ResolveActivity(requestID, slug string) error
 	SendAutoApprovedNotification(req *models.ApprovalRequest, approver string, expiresAt time.Time) error
 	SendWriteAutoApproved(req *models.ApprovalRequest, match writegrant.Match) error
 	SendReminder(req *models.ApprovalRequest) error
 	SendWindowRevoked(window writegrant.Window, revoker string, dropped int) error
+	SendReadWindowRevoked(windowID, revoker string) error
+	SendReadWriteWindowRevoked(window writegrant.Window, revoker string, dropped int) error
 	SendWriteBlocked(req *models.ApprovalRequest, detail string) error
 	// SendAudit sends an owner window or settings alert. level is passive,
 	// active, or time-sensitive.
@@ -387,6 +393,9 @@ func (h *Handler) HandleRequest(w http.ResponseWriter, r *http.Request) {
 		}
 		if session, ok := h.sessions.Match(); ok && h.tapWindowsEnabled() && h.legacyCovers(req, windowItems) {
 			req.Approve()
+			req.Approver = session.Approver
+			req.WriteWindowID = session.ID
+			req.WindowExpiresAt = session.ExpiresAt
 			if err := h.store.Save(req); err != nil {
 				h.writeError(w, http.StatusInternalServerError, "internal_error", "Failed to save request")
 				return
@@ -401,8 +410,13 @@ func (h *Handler) HandleRequest(w http.ResponseWriter, r *http.Request) {
 			return
 		}
 	}
-	if req.IsWrite() && h.autoApproveWrite(w, req) {
-		return
+	if req.IsWrite() {
+		if h.tryOwnerWriteWindow(w, req) {
+			return
+		}
+		if h.autoApproveWrite(w, req) {
+			return
+		}
 	}
 
 	stored, reused, err := h.store.SaveOrRenew(req, ttl)
@@ -602,16 +616,16 @@ func (h *Handler) precheckFiles(req *models.ApprovalRequest) (int, string, strin
 	return 0, "", ""
 }
 
-// windowTTL is the window the approver may open from req's approval card.
-// It is zero, so no window button is offered, while tap windows are off.
-func (h *Handler) windowTTL(req *models.ApprovalRequest) time.Duration {
+// windowTTLs returns the tap-opened window durations offered on approval cards.
+// Both are zero while tap windows are off.
+func (h *Handler) windowTTLs() models.WindowTTLs {
 	if !h.tapWindowsEnabled() {
-		return 0
+		return models.WindowTTLs{}
 	}
-	if req.IsWrite() {
-		return h.config.WriteWindowTTL
+	return models.WindowTTLs{
+		Read:  h.config.AutoApproveTTL,
+		Write: h.config.WriteWindowTTL,
 	}
-	return h.config.AutoApproveTTL
 }
 
 // autoApproveWrite approves req when a live write window or follow-up grant
@@ -1164,30 +1178,19 @@ func (h *Handler) HandleTelegramAction(callbackID, data, approver string) {
 		return
 	}
 	if action == "revoke_window" {
-		window, dropped, open := h.grants.Revoke(id)
+		scope, _, open := h.revokeTapWindow(id, approver)
 		if !open {
-			h.answerCallback(callbackID, "Write window already closed")
+			h.answerCallback(callbackID, "Window already closed")
 			return
 		}
-		h.answerCallback(callbackID, "Write window revoked")
-		if tg := h.tg(); tg != nil {
-			if err := tg.SendWindowRevoked(window, approver, dropped); err != nil {
-				h.log.Error("Failed to confirm write window revocation", logger.F("error", err.Error(), "window_id", window.ID))
-			}
+		switch scope {
+		case models.WindowScopeReadsWrites:
+			h.answerCallback(callbackID, "Reads + writes window revoked")
+		case models.WindowScopeReads:
+			h.answerCallback(callbackID, "Read window revoked")
+		default:
+			h.answerCallback(callbackID, "Write window revoked")
 		}
-		if h.pwClient != nil {
-			if err := h.pwClient.SendWindowRevoked(window, approver, dropped); err != nil {
-				h.log.Error("Failed to send PushWard write window revocation", logger.F("error", err.Error(), "window_id", window.ID))
-			}
-		}
-		if h.approvals != nil {
-			h.approvals.broadcast(ApprovalEvent{
-				Type:     "window.revoked",
-				WindowID: window.ID,
-				Approver: approver,
-			})
-		}
-		h.log.Info("Write window revoked", logger.F("window_id", window.ID, "revoked_by", approver, "follow_up_grants_removed", dropped))
 		return
 	}
 
@@ -1217,11 +1220,12 @@ func (h *Handler) HandleTelegramAction(callbackID, data, approver string) {
 		h.answerCallback(callbackID, "Enter the values on the linked page to approve this write")
 		return
 	}
-	if (action == "approve_window" || action == "approve_writes") && !h.tapWindowsEnabled() {
+	isWindowAction := action == "approve_window" || action == "approve_writes" || action == "approve_read_write"
+	if isWindowAction && !h.tapWindowsEnabled() {
 		h.answerCallback(callbackID, "Tap windows are off (see /settings)")
 		return
 	}
-	if req.Sensitive && (action == "approve_window" || action == "approve_writes") {
+	if req.Sensitive && isWindowAction {
 		h.answerCallback(callbackID, "Card requests are approved one at a time")
 		return
 	}
@@ -1242,31 +1246,40 @@ func (h *Handler) HandleTelegramAction(callbackID, data, approver string) {
 		h.log.Info("Request approved", logger.F("request_id", req.ID, "approver", approver, "action", req.Action))
 
 	case "approve_window":
-		if req.IsWrite() {
+		if req.IsWrite() || h.config.AutoApproveTTL <= 0 {
 			h.answerCallback(callbackID, "Read windows do not cover writes")
 			return
 		}
+		session := h.sessions.Create(approver, h.config.AutoApproveTTL)
 		req.Approve()
 		req.Approver = approver
-		session := h.sessions.Create(approver, h.config.AutoApproveTTL)
+		req.WriteWindowID = session.ID
+		req.WindowExpiresAt = session.ExpiresAt
+		req.WindowScope = models.WindowScopeReads
 		h.updateRequest(req)
-		h.answerCallback(callbackID, "Approved with window")
+		h.answerCallback(callbackID, "Approved with read window")
 		if h.tgClient != nil && req.TelegramMsgID != 0 {
-			_ = h.tgClient.UpdateMessageApproved(req.TelegramMsgID, req, approver)
+			_ = h.tgClient.UpdateMessageApprovedReadWindow(req.TelegramMsgID, req, approver, session.ID, session.ExpiresAt)
 		}
 		if !fromPushWard {
 			h.resolvePushWard(req)
 		}
 		h.emitApprovalEvent("approval.approved", req)
+		h.audit.Event(audit.WindowOpened, map[string]any{
+			"window": session.ID, "source": "tap", "mode": models.WindowScopeReads,
+			"request_id": req.ID, "opener": approver, "vault": req.Vault,
+			"expires_at": session.ExpiresAt.Format(time.RFC3339),
+		})
 		h.log.Info("Request approved with auto-approval window", logger.F(
 			"request_id", req.ID,
 			"session_id", session.ID,
 			"approver", approver,
+			"scope", models.WindowScopeReads,
 			"expires_at", session.ExpiresAt.Format(time.RFC3339),
 		))
 
 	case "approve_writes":
-		if !req.IsWrite() || h.config.WriteWindowTTL <= 0 {
+		if h.config.WriteWindowTTL <= 0 || req.Vault == "" {
 			h.answerCallback(callbackID, "Write windows are not available for this request")
 			return
 		}
@@ -1274,6 +1287,8 @@ func (h *Handler) HandleTelegramAction(callbackID, data, approver string) {
 		req.Approve()
 		req.Approver = approver
 		req.WriteWindowID = window.ID
+		req.WindowExpiresAt = window.ExpiresAt
+		req.WindowScope = models.WindowScopeWrites
 		h.updateRequest(req)
 		h.answerCallback(callbackID, "Approved with write window")
 		if h.tgClient != nil && req.TelegramMsgID != 0 {
@@ -1283,10 +1298,57 @@ func (h *Handler) HandleTelegramAction(callbackID, data, approver string) {
 			h.resolvePushWard(req)
 		}
 		h.emitApprovalEvent("approval.approved", req)
+		h.audit.Event(audit.WindowOpened, map[string]any{
+			"window": window.ID, "source": "tap", "mode": models.WindowScopeWrites,
+			"request_id": req.ID, "opener": approver, "vault": window.Scope.Vault,
+			"machine": window.Scope.Machine, "requester_ip": window.Scope.IP, "agent_id": window.Scope.AgentID,
+			"expires_at": window.ExpiresAt.Format(time.RFC3339),
+		})
 		h.log.Info("Write approved with write window", logger.F(
 			"request_id", req.ID,
 			"window_id", window.ID,
 			"approver", approver,
+			"scope", models.WindowScopeWrites,
+			"machine", window.Scope.Machine,
+			"requester_ip", window.Scope.IP,
+			"paseo_agent_id", window.Scope.AgentID,
+			"vault", window.Scope.Vault,
+			"expires_at", window.ExpiresAt.Format(time.RFC3339),
+		))
+
+	case "approve_read_write":
+		rwTTL := h.windowTTLs().ReadWrite()
+		if rwTTL <= 0 || req.Vault == "" {
+			h.answerCallback(callbackID, "Reads + writes windows are not available for this request")
+			return
+		}
+		window := h.grants.OpenWindow(approver, req.ID, writegrant.ScopeOf(req), rwTTL)
+		h.sessions.CreateWithExpiry(window.ID, approver, window.ExpiresAt)
+		req.Approve()
+		req.Approver = approver
+		req.WriteWindowID = window.ID
+		req.WindowExpiresAt = window.ExpiresAt
+		req.WindowScope = models.WindowScopeReadsWrites
+		h.updateRequest(req)
+		h.answerCallback(callbackID, "Approved with reads + writes window")
+		if h.tgClient != nil && req.TelegramMsgID != 0 {
+			_ = h.tgClient.UpdateMessageApprovedReadWriteWindow(req.TelegramMsgID, req, approver, window)
+		}
+		if !fromPushWard {
+			h.resolvePushWard(req)
+		}
+		h.emitApprovalEvent("approval.approved", req)
+		h.audit.Event(audit.WindowOpened, map[string]any{
+			"window": window.ID, "source": "tap", "mode": models.WindowScopeReadsWrites,
+			"request_id": req.ID, "opener": approver, "vault": window.Scope.Vault,
+			"machine": window.Scope.Machine, "requester_ip": window.Scope.IP, "agent_id": window.Scope.AgentID,
+			"expires_at": window.ExpiresAt.Format(time.RFC3339),
+		})
+		h.log.Info("Request approved with reads + writes window", logger.F(
+			"request_id", req.ID,
+			"window_id", window.ID,
+			"approver", approver,
+			"scope", models.WindowScopeReadsWrites,
 			"machine", window.Scope.Machine,
 			"requester_ip", window.Scope.IP,
 			"paseo_agent_id", window.Scope.AgentID,
@@ -1311,6 +1373,67 @@ func (h *Handler) HandleTelegramAction(callbackID, data, approver string) {
 	default:
 		h.answerCallback(callbackID, "Unknown action")
 	}
+}
+
+// revokeTapWindow closes a tap-opened read, write, or combined reads+writes
+// window and notifies all configured channels.
+func (h *Handler) revokeTapWindow(id, approver string) (scope string, dropped int, ok bool) {
+	window, writeDropped, writeOpen := h.grants.Revoke(id)
+	_, readOpen := h.sessions.Revoke(id)
+	if !writeOpen && !readOpen {
+		return "", 0, false
+	}
+	switch {
+	case writeOpen && readOpen:
+		scope = models.WindowScopeReadsWrites
+		if tg := h.tg(); tg != nil {
+			if err := tg.SendReadWriteWindowRevoked(window, approver, writeDropped); err != nil {
+				h.log.Error("Failed to confirm reads+writes window revocation", logger.F("error", err.Error(), "window_id", window.ID))
+			}
+		}
+		if h.pwClient != nil {
+			if err := h.pwClient.SendReadWriteWindowRevoked(window, approver, writeDropped); err != nil {
+				h.log.Error("Failed to send PushWard reads+writes window revocation", logger.F("error", err.Error(), "window_id", window.ID))
+			}
+		}
+	case writeOpen:
+		scope = models.WindowScopeWrites
+		if tg := h.tg(); tg != nil {
+			if err := tg.SendWindowRevoked(window, approver, writeDropped); err != nil {
+				h.log.Error("Failed to confirm write window revocation", logger.F("error", err.Error(), "window_id", window.ID))
+			}
+		}
+		if h.pwClient != nil {
+			if err := h.pwClient.SendWindowRevoked(window, approver, writeDropped); err != nil {
+				h.log.Error("Failed to send PushWard write window revocation", logger.F("error", err.Error(), "window_id", window.ID))
+			}
+		}
+	default:
+		scope = models.WindowScopeReads
+		if tg := h.tg(); tg != nil {
+			if err := tg.SendReadWindowRevoked(id, approver); err != nil {
+				h.log.Error("Failed to confirm read window revocation", logger.F("error", err.Error(), "window_id", id))
+			}
+		}
+		if h.pwClient != nil {
+			if err := h.pwClient.SendReadWindowRevoked(id, approver); err != nil {
+				h.log.Error("Failed to send PushWard read window revocation", logger.F("error", err.Error(), "window_id", id))
+			}
+		}
+	}
+	if h.approvals != nil {
+		h.approvals.broadcast(ApprovalEvent{
+			Type:     "window.revoked",
+			WindowID: id,
+			Approver: approver,
+		})
+	}
+	h.audit.Event(audit.WindowClosed, map[string]any{
+		"window": id, "source": "tap", "mode": scope, "reason": ownerwindow.ReasonRevoked,
+		"by": approver, "follow_up_grants_removed": writeDropped,
+	})
+	h.log.Info("Approval window revoked", logger.F("window_id", id, "scope", scope, "revoked_by", approver, "follow_up_grants_removed", writeDropped))
+	return scope, writeDropped, true
 }
 
 func (h *Handler) resolvePushWard(req *models.ApprovalRequest) {
@@ -1371,10 +1494,10 @@ func (h *Handler) notifyWriteAutoApproved(req *models.ApprovalRequest, match wri
 }
 
 func (h *Handler) deliverApprovalRequest(w http.ResponseWriter, req *models.ApprovalRequest) bool {
-	ttl := h.windowTTL(req)
+	ttls := h.windowTTLs()
 	delivered := false
 	sendTelegram := func() bool {
-		msgID, err := h.tgClient.SendApprovalRequest(req, h.config.WebhookBaseURL, ttl)
+		msgID, err := h.tgClient.SendApprovalRequest(req, h.config.WebhookBaseURL, ttls)
 		if err != nil {
 			h.log.Error("Failed to send Telegram approval request", logger.F("error", err.Error(), "request_id", req.ID))
 			return false
@@ -1390,7 +1513,7 @@ func (h *Handler) deliverApprovalRequest(w http.ResponseWriter, req *models.Appr
 	// Entry-page writes are approved by submitting the page linked from
 	// Telegram; PushWard approval cards need at least two options.
 	if h.pwClient != nil && !req.AwaitingOwner() {
-		slug, err := h.pwClient.SendApprovalRequest(req, ttl)
+		slug, err := h.pwClient.SendApprovalRequest(req, ttls)
 		if err != nil {
 			h.log.Error("Failed to send PushWard approval request", logger.F("error", err.Error(), "request_id", req.ID))
 		} else {
@@ -1424,17 +1547,17 @@ func (h *Handler) deliverApprovalRequest(w http.ResponseWriter, req *models.Appr
 }
 
 func (h *Handler) refreshApprovalRequest(w http.ResponseWriter, req *models.ApprovalRequest) bool {
-	ttl := h.windowTTL(req)
+	ttls := h.windowTTLs()
 	refreshed := false
 	if h.tgClient != nil && req.TelegramMsgID != 0 {
-		if err := h.tgClient.UpdateApprovalRequest(req.TelegramMsgID, req, ttl); err != nil {
+		if err := h.tgClient.UpdateApprovalRequest(req.TelegramMsgID, req, ttls); err != nil {
 			h.log.Error("Failed to refresh Telegram approval request", logger.F("error", err.Error(), "request_id", req.ID, "telegram_message_id", req.TelegramMsgID))
 		} else {
 			refreshed = true
 		}
 	}
 	if h.pwClient != nil && !req.AwaitingOwner() {
-		if err := h.pwClient.UpdateApprovalRequest(req.PushWardSlug, req, ttl); err != nil {
+		if err := h.pwClient.UpdateApprovalRequest(req.PushWardSlug, req, ttls); err != nil {
 			h.log.Error("Failed to refresh PushWard approval request", logger.F("error", err.Error(), "request_id", req.ID, "slug", req.PushWardSlug))
 		} else {
 			refreshed = true

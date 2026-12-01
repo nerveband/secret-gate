@@ -48,16 +48,19 @@ const (
 
 var (
 	errOwnerDisabled = errors.New("phone windows are off")
+	errWriteDisabled = errors.New("write windows are disabled")
 	errNoVault       = errors.New("no vault is configured for owner windows")
 	errUnknownVault  = errors.New("that vault is not configured for owner windows")
 	errAuditDown     = errors.New("the window audit message could not be delivered")
 	errBadMinutes    = errors.New("minutes out of range")
+	errBadMode       = errors.New("invalid window mode")
 )
 
 // openConfirm is a window waiting for the owner's second tap.
 type openConfirm struct {
 	minutes   int
 	vault     string
+	mode      string
 	source    string
 	userID    int64
 	messageID int
@@ -177,10 +180,40 @@ func (h *Handler) ownerTag() string { return h.policy.Tag }
 
 func windowView(w ownerwindow.Window) telegram.WindowView {
 	return telegram.WindowView{
-		ID: w.ID, Vault: w.Vault, Tag: w.Tag, Source: w.Source, Opener: w.Opener,
+		ID: w.ID, Vault: w.Vault, Mode: w.EffectiveMode(), Tag: w.Tag, Source: w.Source, Opener: w.Opener,
 		OpenedAt: w.OpenedAt, ExpiresAt: w.ExpiresAt, ClosedAt: w.ClosedAt,
 		Requests: w.Requests, MaxRequests: w.MaxRequests, Items: w.Items, MaxItems: w.MaxItems,
 	}
+}
+
+func (h *Handler) tapWindowViews() []telegram.TapWindowView {
+	sessions := h.sessions.List()
+	windows := h.grants.ListWindows()
+	readByID := make(map[string]time.Time, len(sessions))
+	for _, s := range sessions {
+		readByID[s.ID] = s.ExpiresAt
+	}
+	var out []telegram.TapWindowView
+	seen := make(map[string]bool)
+	for _, w := range windows {
+		mode := models.WindowScopeWrites
+		if _, hasRead := readByID[w.ID]; hasRead {
+			mode = models.WindowScopeReadsWrites
+		}
+		seen[w.ID] = true
+		out = append(out, telegram.TapWindowView{
+			ID: w.ID, Mode: mode, Vault: w.Scope.Vault, Approver: w.Approver, ExpiresAt: w.ExpiresAt,
+		})
+	}
+	for _, s := range sessions {
+		if seen[s.ID] {
+			continue
+		}
+		out = append(out, telegram.TapWindowView{
+			ID: s.ID, Mode: models.WindowScopeReads, Approver: s.Approver, ExpiresAt: s.ExpiresAt,
+		})
+	}
+	return out
 }
 
 func windowViews(ws []ownerwindow.Window) []telegram.WindowView {
@@ -230,7 +263,7 @@ func (h *Handler) tryOwnerWindow(w http.ResponseWriter, req *models.ApprovalRequ
 		}
 		return false
 	}
-	if len(res.NewItems) > 0 && !h.announceUse(res, req) {
+	if len(res.NewItems) > 0 && !h.announceUse(res, req, false) {
 		h.owner.Release(res)
 		req.WindowNote = ownerwindow.ReasonText(ownerwindow.ReasonAudit)
 		h.audit.Event(audit.WindowNotCovered, map[string]any{
@@ -243,13 +276,15 @@ func (h *Handler) tryOwnerWindow(w http.ResponseWriter, req *models.ApprovalRequ
 	req.AutoApproved = models.AutoApprovedOwnerWindow
 	req.WriteWindowID = res.Window.ID
 	req.WindowExpiresAt = res.Window.ExpiresAt
+	req.WindowScope = res.Window.EffectiveMode()
 	if err := h.store.Save(req); err != nil {
 		h.owner.Release(res)
 		h.writeError(w, http.StatusInternalServerError, "internal_error", "Failed to save request")
 		return true
 	}
 	h.audit.Event(audit.WindowUsed, map[string]any{
-		"window": res.Window.ID, "request_id": req.ID, "items": titles(items), "vault": res.Window.Vault,
+		"window": res.Window.ID, "mode": res.Window.EffectiveMode(), "action": "read",
+		"request_id": req.ID, "items": titles(items), "vault": res.Window.Vault,
 		"fields": requestedFieldNames(req), "machine": req.RequesterMachine, "requester_ip": req.RequesterIP,
 		"agent_id": req.Context.PaseoAgentID, "project": req.Context.Project,
 		"requests": res.Window.Requests, "distinct_items": len(res.Window.Items),
@@ -262,6 +297,87 @@ func (h *Handler) tryOwnerWindow(w http.ResponseWriter, req *models.ApprovalRequ
 		Message:   "Request auto-approved by the read window the owner opened.",
 	})
 	return true
+}
+
+// tryOwnerWriteWindow approves a new-item write when an open write-capable
+// owner window covers every mutation in req. Every covered write sends a
+// fail-closed audit message first; updates to existing items are never covered.
+func (h *Handler) tryOwnerWriteWindow(w http.ResponseWriter, req *models.ApprovalRequest) bool {
+	if req.Sensitive || !h.ownerWindowsEnabled() || h.config.WriteWindowTTL <= 0 {
+		return false
+	}
+	items := make([]ownerwindow.Item, 0, len(req.Mutations))
+	for _, m := range req.Mutations {
+		items = append(items, ownerwindow.Item{
+			Vault:       req.Vault,
+			Title:       m.Item,
+			Category:    firstNonEmpty(m.TargetCategory, m.Category),
+			Operation:   m.Operation,
+			FieldLabels: m.Labels(),
+			Attachments: len(m.Files) > 0,
+		})
+	}
+	res := h.owner.Take(ownerwindow.TakeRequest{
+		Items: items, Write: true, Machine: req.RequesterMachine, AgentID: req.Context.PaseoAgentID, Policy: h.policy,
+	})
+	if res.Closed != nil {
+		h.announceClosed(*res.Closed, "")
+	}
+	if !res.Covered {
+		if res.Reason != ownerwindow.ReasonNoWindow {
+			req.WindowNote = ownerwindow.ReasonText(res.Reason)
+			h.audit.Event(audit.WindowNotCovered, map[string]any{
+				"window": res.Window.ID, "mode": res.Window.EffectiveMode(), "action": "write",
+				"request_id": req.ID, "items": titles(items), "reason": res.Reason,
+				"machine": req.RequesterMachine, "agent_id": req.Context.PaseoAgentID,
+			})
+		}
+		return false
+	}
+	// Every write under an owner window must deliver an audit message first.
+	if !h.announceUse(res, req, true) {
+		h.owner.Release(res)
+		req.WindowNote = ownerwindow.ReasonText(ownerwindow.ReasonAudit)
+		h.audit.Event(audit.WindowNotCovered, map[string]any{
+			"window": res.Window.ID, "mode": res.Window.EffectiveMode(), "action": "write",
+			"request_id": req.ID, "items": titles(items), "reason": ownerwindow.ReasonAudit,
+		})
+		return false
+	}
+	req.Approve()
+	req.Approver = res.Window.Opener
+	req.AutoApproved = models.AutoApprovedOwnerWindow
+	req.WriteWindowID = res.Window.ID
+	req.WindowExpiresAt = res.Window.ExpiresAt
+	req.WindowScope = res.Window.EffectiveMode()
+	if err := h.store.Save(req); err != nil {
+		h.owner.Release(res)
+		h.writeError(w, http.StatusInternalServerError, "internal_error", "Failed to save request")
+		return true
+	}
+	h.audit.Event(audit.WindowUsed, map[string]any{
+		"window": res.Window.ID, "mode": res.Window.EffectiveMode(), "action": "write",
+		"request_id": req.ID, "items": titles(items), "vault": res.Window.Vault,
+		"fields": requestedWriteFieldNames(req), "machine": req.RequesterMachine, "requester_ip": req.RequesterIP,
+		"agent_id": req.Context.PaseoAgentID, "project": req.Context.Project,
+		"requests": res.Window.Requests, "distinct_items": len(res.Window.Items),
+	})
+	h.emitWindowEvent("window.used", res.Window, "")
+	h.writeJSON(w, http.StatusAccepted, RequestResponse{
+		Token:     req.Token,
+		StatusURL: h.config.WebhookBaseURL + "/status/" + req.Token,
+		ExpiresAt: req.ExpiresAt.Format(time.RFC3339),
+		Message:   "Write auto-approved by the window the owner opened.",
+	})
+	return true
+}
+
+func requestedWriteFieldNames(req *models.ApprovalRequest) []string {
+	var out []string
+	for _, m := range req.Mutations {
+		out = append(out, m.Labels()...)
+	}
+	return out
 }
 
 func titles(items []ownerwindow.Item) []string {
@@ -294,11 +410,20 @@ func agentLine(req *models.ApprovalRequest) string {
 	return strings.Join(parts, ", ")
 }
 
-// announceUse sends the first-use audit for newly covered items. It reports
+// announceUse sends the audit message for covered items. It reports
 // whether at least one channel delivered it.
-func (h *Handler) announceUse(res ownerwindow.TakeResult, req *models.ApprovalRequest) bool {
+func (h *Handler) announceUse(res ownerwindow.TakeResult, req *models.ApprovalRequest, isWrite bool) bool {
+	itemNames := res.NewItems
+	fields := requestedFieldNames(req)
+	if isWrite {
+		itemNames = make([]string, 0, len(req.Mutations))
+		for _, m := range req.Mutations {
+			itemNames = append(itemNames, m.Item)
+		}
+		fields = requestedWriteFieldNames(req)
+	}
 	use := telegram.WindowUse{
-		Window: windowView(res.Window), Items: res.NewItems, Fields: requestedFieldNames(req),
+		Window: windowView(res.Window), Write: isWrite, Items: itemNames, Fields: fields,
 		Agent: agentLine(req), Reason: firstNonEmpty(req.Reason, req.Context.Task), Request: req.ID,
 	}
 	delivered := false
@@ -311,8 +436,13 @@ func (h *Handler) announceUse(res ownerwindow.TakeResult, req *models.ApprovalRe
 		}
 	}
 	if h.pwClient != nil {
-		title := "📖 Read via window: " + strings.Join(res.NewItems, ", ")
-		body := fmt.Sprintf("%s in %q, %d of %d reads.\nBy: %s", fieldSummary(use.Fields), res.Window.Vault, res.Window.Requests, res.Window.MaxRequests, use.Agent)
+		title := "📖 Read via window: " + strings.Join(itemNames, ", ")
+		unit := "reads"
+		if isWrite {
+			title = "✍️ Write via window: " + strings.Join(itemNames, ", ")
+			unit = "writes"
+		}
+		body := fmt.Sprintf("%s in %q, %d of %d %s.\nBy: %s", fieldSummary(use.Fields), res.Window.Vault, res.Window.Requests, res.Window.MaxRequests, unit, use.Agent)
 		if err := h.pwClient.SendAudit(title, res.Window.Vault, body, "active"); err != nil {
 			h.log.Error("Failed to send window use audit to PushWard", logger.F("error", err.Error(), "window", res.Window.ID))
 		} else {
@@ -375,6 +505,7 @@ func markProcessOnly(values map[string]string) {
 type openRequest struct {
 	Minutes int
 	Vault   string
+	Mode    string // reads (default), writes, or reads_writes
 	Source  string
 	Opener  string
 	Machine string
@@ -401,11 +532,36 @@ func (h *Handler) resolveVault(name string) (string, error) {
 	return "", errUnknownVault
 }
 
-// resolveMinutes returns the window length for a request of m minutes
-// (0 means the default) or errBadMinutes.
-func (h *Handler) resolveMinutes(m int) (time.Duration, error) {
+func (h *Handler) resolveMode(raw string) (string, error) {
+	mode, ok := ownerwindow.NormalizeMode(raw)
+	if !ok {
+		return "", errBadMode
+	}
+	if (mode == ownerwindow.ModeWrites || mode == ownerwindow.ModeReadsWrites) && h.config.WriteWindowTTL <= 0 {
+		return "", errWriteDisabled
+	}
+	return mode, nil
+}
+
+// resolveMinutesForMode returns the window length for m minutes (0 means
+// the mode's default) or errBadMinutes.
+func (h *Handler) resolveMinutesForMode(m int, mode string) (time.Duration, error) {
 	if m == 0 {
-		return h.ownerTTL(), nil
+		switch mode {
+		case ownerwindow.ModeWrites:
+			if h.config.WriteWindowTTL > 0 && h.config.WriteWindowTTL <= h.ownerMax() {
+				return h.config.WriteWindowTTL, nil
+			}
+			return h.ownerTTL(), nil
+		case ownerwindow.ModeReadsWrites:
+			ttl := h.ownerTTL()
+			if h.config.WriteWindowTTL > 0 && h.config.WriteWindowTTL < ttl {
+				ttl = h.config.WriteWindowTTL
+			}
+			return ttl, nil
+		default:
+			return h.ownerTTL(), nil
+		}
 	}
 	d := time.Duration(m) * time.Minute
 	if d < minWindow || d > h.ownerMax() {
@@ -420,17 +576,21 @@ func (h *Handler) openOwnerWindow(r openRequest) (ownerwindow.Window, error) {
 	if !h.ownerWindowsEnabled() {
 		return ownerwindow.Window{}, errOwnerDisabled
 	}
+	mode, err := h.resolveMode(r.Mode)
+	if err != nil {
+		return ownerwindow.Window{}, err
+	}
 	vault, err := h.resolveVault(r.Vault)
 	if err != nil {
 		return ownerwindow.Window{}, err
 	}
-	ttl, err := h.resolveMinutes(r.Minutes)
+	ttl, err := h.resolveMinutesForMode(r.Minutes, mode)
 	if err != nil {
 		return ownerwindow.Window{}, err
 	}
 	requests, items := h.ownerBudget()
 	win, err := h.owner.Open(ownerwindow.OpenParams{
-		Vault: vault, Tag: h.ownerTag(), Source: r.Source, Opener: r.Opener, TTL: ttl,
+		Vault: vault, Mode: mode, Tag: h.ownerTag(), Source: r.Source, Opener: r.Opener, TTL: ttl,
 		MaxRequests: requests, MaxItems: items, Machine: r.Machine, AgentID: r.AgentID,
 	}, h.ownerLimits())
 	if err != nil {
@@ -438,16 +598,27 @@ func (h *Handler) openOwnerWindow(r openRequest) (ownerwindow.Window, error) {
 	}
 	if !h.announceOpened(win, r.ConfirmMessage) {
 		h.owner.Revoke(win.ID, ownerwindow.ReasonAudit)
-		h.audit.Event(audit.WindowRejected, map[string]any{"reason": ownerwindow.ReasonAudit, "source": r.Source, "opener": r.Opener})
+		h.audit.Event(audit.WindowRejected, map[string]any{"reason": ownerwindow.ReasonAudit, "mode": mode, "source": r.Source, "opener": r.Opener})
 		return ownerwindow.Window{}, errAuditDown
 	}
 	h.audit.Event(audit.WindowOpened, map[string]any{
-		"window": win.ID, "source": r.Source, "opener": r.Opener, "vault": win.Vault, "tag": win.Tag,
+		"window": win.ID, "mode": win.EffectiveMode(), "source": r.Source, "opener": r.Opener, "vault": win.Vault, "tag": win.Tag,
 		"expires_at": win.ExpiresAt.Format(time.RFC3339), "max_requests": win.MaxRequests, "max_items": win.MaxItems,
 		"machine_pin": win.Machine, "agent_pin": win.AgentID,
 	})
 	h.emitWindowEvent("window.opened", win, "")
 	return win, nil
+}
+
+func modeAuditLabel(mode string) string {
+	switch mode {
+	case ownerwindow.ModeWrites:
+		return "Writes"
+	case ownerwindow.ModeReadsWrites:
+		return "Reads + writes"
+	default:
+		return "Reads"
+	}
 }
 
 // announceOpened shows the window card and alerts every channel. It reports
@@ -474,12 +645,15 @@ func (h *Handler) announceOpened(win ownerwindow.Window, confirmMessage int) boo
 		}
 	}
 	if h.pwClient != nil {
-		title := "🟢 Reads window open until " + tz.Clock(win.ExpiresAt)
+		label := modeAuditLabel(win.EffectiveMode())
+		title := "🟢 " + label + " window open until " + tz.Clock(win.ExpiresAt)
 		scope := "every item in it except Secret Gate credentials, cards, passkeys, and files"
-		if win.Tag != "" {
+		if win.EffectiveMode() == ownerwindow.ModeWrites {
+			scope = "new items only (no reads, no updates to existing items, no cards, passkeys, files, or Secret Gate credentials)"
+		} else if win.Tag != "" {
 			scope = fmt.Sprintf("items tagged %q only", win.Tag)
 		}
-		body := fmt.Sprintf("Vault %q: %s. Opened by %s (%s). Max %d reads, %d items.", win.Vault, scope, win.Opener, win.Source, win.MaxRequests, win.MaxItems)
+		body := fmt.Sprintf("Vault %q: %s. Opened by %s (%s). Max %d requests, %d items.", win.Vault, scope, win.Opener, win.Source, win.MaxRequests, win.MaxItems)
 		if err := h.pwClient.SendAudit(title, win.Vault, body, "time-sensitive"); err != nil {
 			h.log.Error("Failed to send the window alert to PushWard", logger.F("error", err.Error(), "window", win.ID))
 		} else {
@@ -502,14 +676,15 @@ func (h *Handler) announceClosed(w ownerwindow.Window, by string) {
 		}
 	}
 	if h.pwClient != nil {
-		title := "⌛ Reads window closed: " + view.CloseReason
-		body := fmt.Sprintf("Vault %q, %d of %d reads, %d items.", w.Vault, w.Requests, w.MaxRequests, len(w.Items))
+		label := modeAuditLabel(w.EffectiveMode())
+		title := "⌛ " + label + " window closed: " + view.CloseReason
+		body := fmt.Sprintf("Vault %q, %d of %d requests, %d items.", w.Vault, w.Requests, w.MaxRequests, len(w.Items))
 		if err := h.pwClient.SendAudit(title, w.Vault, body, "passive"); err != nil {
 			h.log.Error("Failed to send the window close alert to PushWard", logger.F("error", err.Error(), "window", w.ID))
 		}
 	}
 	h.audit.Event(audit.WindowClosed, map[string]any{
-		"window": w.ID, "reason": w.CloseReason, "by": by, "requests": w.Requests, "distinct_items": len(w.Items),
+		"window": w.ID, "mode": w.EffectiveMode(), "reason": w.CloseReason, "by": by, "requests": w.Requests, "distinct_items": len(w.Items),
 	})
 	h.emitWindowEvent("window.closed", w, w.CloseReason)
 }
@@ -520,6 +695,7 @@ func (h *Handler) closeOwnerWindow(id, by string) bool {
 	if !ok {
 		return false
 	}
+	h.grants.RevokeFollowUps(id)
 	h.announceClosed(w, by)
 	return true
 }
@@ -527,9 +703,44 @@ func (h *Handler) closeOwnerWindow(id, by string) bool {
 func (h *Handler) closeAllOwnerWindows(reason, by string) int {
 	ws := h.owner.RevokeAll(reason)
 	for _, w := range ws {
+		h.grants.RevokeFollowUps(w.ID)
 		h.announceClosed(w, by)
 	}
 	return len(ws)
+}
+
+// closeAllActiveWindows closes every open owner window and every active tap
+// window (reads, writes, and reads+writes), returning the number of distinct
+// windows closed.
+func (h *Handler) closeAllActiveWindows(reason, by string) int {
+	closed := h.closeAllOwnerWindows(reason, by)
+	closedIDs := map[string]bool{}
+	for _, w := range h.grants.ClearWindows() {
+		closedIDs[w.ID] = true
+		_, readOpen := h.sessions.Revoke(w.ID)
+		mode := models.WindowScopeWrites
+		if readOpen {
+			mode = models.WindowScopeReadsWrites
+		}
+		h.audit.Event(audit.WindowClosed, map[string]any{
+			"window": w.ID, "source": "tap", "mode": mode, "reason": reason, "by": by,
+		})
+		if h.approvals != nil {
+			h.approvals.broadcast(ApprovalEvent{Type: "window.revoked", WindowID: w.ID, Approver: by})
+		}
+	}
+	for _, s := range h.sessions.List() {
+		if _, ok := h.sessions.Revoke(s.ID); ok && !closedIDs[s.ID] {
+			closedIDs[s.ID] = true
+			h.audit.Event(audit.WindowClosed, map[string]any{
+				"window": s.ID, "source": "tap", "mode": models.WindowScopeReads, "reason": reason, "by": by,
+			})
+			if h.approvals != nil {
+				h.approvals.broadcast(ApprovalEvent{Type: "window.revoked", WindowID: s.ID, Approver: by})
+			}
+		}
+	}
+	return closed + len(closedIDs)
 }
 
 // sweepOwnerWindows closes windows that ran out of time and edits the
@@ -558,14 +769,14 @@ func (h *Handler) AnnounceStartup() {
 	if len(h.config.OwnerWindowVaults) == 0 {
 		return
 	}
-	text := "🔐 Secret Gate started. No read window is open."
+	text := "🔐 Secret Gate started. No approval window is open."
 	if h.ctl != nil && h.telegramMode() != settings.NotifyOff {
 		if _, err := h.ctl.Send(text, nil); err != nil {
 			h.log.Error("Failed to send the startup notice", logger.F("error", err.Error()))
 		}
 	}
 	if h.pwClient != nil {
-		_ = h.pwClient.SendAudit("🔐 Secret Gate started", "", "No read window is open.", "passive")
+		_ = h.pwClient.SendAudit("🔐 Secret Gate started", "", "No approval window is open.", "passive")
 	}
 }
 
@@ -669,10 +880,10 @@ func (h *Handler) HandleTelegramMessage(m *telegram.Message) {
 	case "open":
 		h.commandOpen(args, by, userID)
 	case "close":
-		n := h.closeAllOwnerWindows(ownerwindow.ReasonRevoked, by)
+		n := h.closeAllActiveWindows(ownerwindow.ReasonRevoked, by)
 		h.reply(fmt.Sprintf("🛑 Closed %d window(s).", n), nil)
 	case "windows":
-		text, kb := telegram.WindowListMessage(windowViews(h.owner.List()))
+		text, kb := telegram.WindowListMessage(windowViews(h.owner.List()), h.tapWindowViews()...)
 		h.reply(text, kb)
 	case "pending":
 		h.sendPending()
@@ -716,22 +927,28 @@ func parseMinutes(s string) (int, bool) {
 }
 
 func (h *Handler) commandOpen(args []string, by string, userID int64) {
-	minutes, vault := 0, ""
+	minutes, vault, mode := 0, "", ""
 	for _, a := range args {
+		if mode == "" {
+			if parsed, ok := ownerwindow.NormalizeMode(a); ok && strings.TrimSpace(a) != "" {
+				mode = parsed
+				continue
+			}
+		}
 		if n, ok := parseMinutes(a); ok {
 			minutes = n
 			continue
 		}
 		vault = strings.TrimSpace(vault + " " + a)
 	}
-	h.beginOpen(openRequest{Minutes: minutes, Vault: vault, Source: sourceCommand, Opener: by}, userID)
+	h.beginOpen(openRequest{Minutes: minutes, Vault: vault, Mode: mode, Source: sourceCommand, Opener: by}, userID)
 }
 
 // beginOpen validates a request and posts the confirm card. Nothing opens
 // until the owner taps it.
 func (h *Handler) beginOpen(r openRequest, userID int64) (string, bool) {
 	fail := func(msg string) (string, bool) {
-		h.audit.Event(audit.WindowRejected, map[string]any{"reason": msg, "source": r.Source, "opener": r.Opener})
+		h.audit.Event(audit.WindowRejected, map[string]any{"reason": msg, "mode": r.Mode, "source": r.Source, "opener": r.Opener})
 		h.reply("🚫 "+msg, nil)
 		return msg, false
 	}
@@ -741,11 +958,18 @@ func (h *Handler) beginOpen(r openRequest, userID int64) (string, bool) {
 		}
 		return fail("Phone windows are off. Turn them on in /settings.")
 	}
+	mode, err := h.resolveMode(r.Mode)
+	if err != nil {
+		if errors.Is(err, errWriteDisabled) {
+			return fail("Write windows are disabled on this server (WRITE_WINDOW_TTL=0).")
+		}
+		return fail("Mode must be reads, writes, or reads_writes.")
+	}
 	vault, err := h.resolveVault(r.Vault)
 	if err != nil {
 		return fail("That vault is not configured for phone windows.")
 	}
-	ttl, err := h.resolveMinutes(r.Minutes)
+	ttl, err := h.resolveMinutesForMode(r.Minutes, mode)
 	if err != nil {
 		return fail(fmt.Sprintf("Minutes must be between %d and %d.", int(minWindow/time.Minute), int(h.ownerMax()/time.Minute)))
 	}
@@ -767,7 +991,7 @@ func (h *Handler) beginOpen(r openRequest, userID int64) (string, bool) {
 	h.ownerMu.Unlock()
 	requests, items := h.ownerBudget()
 	text, kb := telegram.WindowConfirmMessage(telegram.WindowConfirm{
-		Vault: vault, Tag: h.ownerTag(), Minutes: int(ttl / time.Minute), Until: now.Add(ttl),
+		Vault: vault, Mode: mode, Tag: h.ownerTag(), Minutes: int(ttl / time.Minute), Until: now.Add(ttl),
 		MaxRequests: requests, MaxItems: items, Nonce: nonce,
 	})
 	if h.ctl == nil {
@@ -780,11 +1004,11 @@ func (h *Handler) beginOpen(r openRequest, userID int64) (string, bool) {
 	}
 	h.ownerMu.Lock()
 	h.confirms[nonce] = &openConfirm{
-		minutes: int(ttl / time.Minute), vault: vault, source: r.Source, userID: userID, messageID: id, expires: now.Add(confirmTTL),
+		minutes: int(ttl / time.Minute), vault: vault, mode: mode, source: r.Source, userID: userID, messageID: id, expires: now.Add(confirmTTL),
 	}
 	h.ownerMu.Unlock()
 	h.audit.Event(audit.WindowOpenRequested, map[string]any{
-		"source": r.Source, "opener": r.Opener, "minutes": int(ttl / time.Minute), "vault": vault,
+		"source": r.Source, "opener": r.Opener, "mode": mode, "minutes": int(ttl / time.Minute), "vault": vault,
 	})
 	return "Confirm card sent", true
 }
@@ -801,8 +1025,12 @@ func (h *Handler) handleControl(cb *telegram.CallbackQuery, action, arg, by stri
 	messageID := cb.Message.MessageID
 	switch action {
 	case telegram.CBOpen:
-		minutes, _ := parseMinutes(arg)
-		if msg, ok := h.beginOpen(openRequest{Minutes: minutes, Source: sourcePanel, Opener: by}, cb.From.ID); ok {
+		mode, minStr := "", arg
+		if left, right, hasColon := strings.Cut(arg, ":"); hasColon {
+			mode, minStr = left, right
+		}
+		minutes, _ := parseMinutes(minStr)
+		if msg, ok := h.beginOpen(openRequest{Minutes: minutes, Mode: mode, Source: sourcePanel, Opener: by}, cb.From.ID); ok {
 			h.answerCallback(cb.ID, "Check the confirm card")
 		} else {
 			h.answerCallback(cb.ID, firstNonEmpty(msg, "Not opened"))
@@ -829,11 +1057,11 @@ func (h *Handler) handleControl(cb *telegram.CallbackQuery, action, arg, by stri
 			h.answerCallback(cb.ID, "Window already closed")
 		}
 	case telegram.CBCloseAll:
-		n := h.closeAllOwnerWindows(ownerwindow.ReasonRevoked, by)
+		n := h.closeAllActiveWindows(ownerwindow.ReasonRevoked, by)
 		h.answerCallback(cb.ID, fmt.Sprintf("Closed %d window(s)", n))
 		h.sendPanelEdit(messageID)
 	case telegram.CBWindows:
-		text, kb := telegram.WindowListMessage(windowViews(h.owner.List()))
+		text, kb := telegram.WindowListMessage(windowViews(h.owner.List()), h.tapWindowViews()...)
 		h.reply(text, kb)
 		h.answerCallback(cb.ID, "")
 	case telegram.CBSettings:
@@ -883,7 +1111,7 @@ func (h *Handler) confirmOpen(cb *telegram.CallbackQuery, nonce, by string) {
 		return
 	}
 	win, err := h.openOwnerWindow(openRequest{
-		Minutes: c.minutes, Vault: c.vault, Source: c.source, Opener: by, ConfirmMessage: messageID,
+		Minutes: c.minutes, Vault: c.vault, Mode: c.mode, Source: c.source, Opener: by, ConfirmMessage: messageID,
 	})
 	switch {
 	case err == nil:
@@ -913,12 +1141,12 @@ func openErrorText(err error) string {
 }
 
 func (h *Handler) sendPanel() {
-	text, kb := telegram.PanelMessage(windowViews(h.owner.List()), int(h.ownerTTL()/time.Minute), h.ownerWindowsEnabled())
+	text, kb := telegram.PanelMessage(windowViews(h.owner.List()), int(h.ownerTTL()/time.Minute), int(h.config.WriteWindowTTL/time.Minute), h.ownerWindowsEnabled())
 	h.reply(text, kb)
 }
 
 func (h *Handler) sendPanelEdit(messageID int) {
-	text, kb := telegram.PanelMessage(windowViews(h.owner.List()), int(h.ownerTTL()/time.Minute), h.ownerWindowsEnabled())
+	text, kb := telegram.PanelMessage(windowViews(h.owner.List()), int(h.ownerTTL()/time.Minute), int(h.config.WriteWindowTTL/time.Minute), h.ownerWindowsEnabled())
 	h.edit(messageID, text, kb)
 }
 
@@ -1007,6 +1235,7 @@ func (h *Handler) applySetting(name, value, by string) (string, error) {
 	}
 	if canonical == settings.TapWindows && !after.TapWindows {
 		h.sessions.Clear()
+		h.grants.ClearWindows()
 	}
 	h.audit.Event(audit.SettingsChanged, map[string]any{"setting": canonical, "from": from, "to": to, "by": by, "saved": !notSaved})
 	if h.pwClient != nil {
@@ -1033,7 +1262,7 @@ func (h *Handler) sendPending() int {
 		if req.TelegramMsgID != 0 || h.tgClient == nil {
 			continue
 		}
-		id, err := h.tgClient.SendApprovalRequest(req, h.config.WebhookBaseURL, h.windowTTL(req))
+		id, err := h.tgClient.SendApprovalRequest(req, h.config.WebhookBaseURL, h.windowTTLs())
 		if err != nil {
 			h.log.Error("Failed to send a pending approval to Telegram", logger.F("error", err.Error(), "request_id", req.ID))
 			continue

@@ -9,6 +9,7 @@ package writegrant
 import (
 	"crypto/rand"
 	"encoding/hex"
+	"sort"
 	"sync"
 	"time"
 
@@ -67,7 +68,82 @@ type Store struct {
 
 // NewStore returns an empty grant store.
 func NewStore() *Store {
-	return &Store{now: time.Now, windows: make(map[string]*Window)}
+	return NewStoreWithClock(time.Now)
+}
+
+// NewStoreWithClock returns an empty grant store reading time from now.
+func NewStoreWithClock(now func() time.Time) *Store {
+	if now == nil {
+		now = time.Now
+	}
+	return &Store{now: now, windows: make(map[string]*Window)}
+}
+
+// RevokeFollowUps removes any follow-up grants tied to windowID and returns
+// how many were dropped. Used when an owner write window is closed early.
+func (s *Store) RevokeFollowUps(windowID string) int {
+	if windowID == "" {
+		return 0
+	}
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	kept := s.followUps[:0]
+	dropped := 0
+	for _, f := range s.followUps {
+		if f.windowID == windowID {
+			dropped++
+			continue
+		}
+		kept = append(kept, f)
+	}
+	s.followUps = kept
+	return dropped
+}
+
+// ListWindows returns all live write windows, oldest first.
+func (s *Store) ListWindows() []Window {
+	now := s.now()
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	out := make([]Window, 0, len(s.windows))
+	for id, w := range s.windows {
+		if !now.Before(w.ExpiresAt) {
+			delete(s.windows, id)
+			continue
+		}
+		out = append(out, *w)
+	}
+	sort.Slice(out, func(i, j int) bool { return out[i].CreatedAt.Before(out[j].CreatedAt) })
+	return out
+}
+
+// ClearWindows closes every open write window and drops follow-up grants
+// tied to those windows. It returns the closed windows.
+func (s *Store) ClearWindows() []Window {
+	now := s.now()
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	var closed []Window
+	removedIDs := make(map[string]bool, len(s.windows))
+	for id, w := range s.windows {
+		removedIDs[id] = true
+		if now.Before(w.ExpiresAt) {
+			closed = append(closed, *w)
+		}
+	}
+	s.windows = make(map[string]*Window)
+	if len(removedIDs) > 0 {
+		kept := s.followUps[:0]
+		for _, f := range s.followUps {
+			if removedIDs[f.windowID] {
+				continue
+			}
+			kept = append(kept, f)
+		}
+		s.followUps = kept
+	}
+	sort.Slice(closed, func(i, j int) bool { return closed[i].CreatedAt.Before(closed[j].CreatedAt) })
+	return closed
 }
 
 // OpenWindow starts a write window for scope.

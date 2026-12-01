@@ -26,7 +26,15 @@ func (f *fakeTelegram) AnswerCallbackQuery(_, text string) error {
 }
 func (f *fakeTelegram) UpdateMessageApproved(int, *models.ApprovalRequest, string) error { return nil }
 func (f *fakeTelegram) UpdateMessageDenied(int, *models.ApprovalRequest, string) error   { return nil }
+func (f *fakeTelegram) UpdateMessageApprovedReadWindow(int, *models.ApprovalRequest, string, string, time.Time) error {
+	f.windowEdits++
+	return nil
+}
 func (f *fakeTelegram) UpdateMessageApprovedWriteWindow(int, *models.ApprovalRequest, string, writegrant.Window) error {
+	f.windowEdits++
+	return nil
+}
+func (f *fakeTelegram) UpdateMessageApprovedReadWriteWindow(int, *models.ApprovalRequest, string, writegrant.Window) error {
 	f.windowEdits++
 	return nil
 }
@@ -46,6 +54,14 @@ func (f *fakeTelegram) SendReminder(*models.ApprovalRequest) error {
 	return nil
 }
 func (f *fakeTelegram) SendWindowRevoked(writegrant.Window, string, int) error {
+	f.revoked++
+	return nil
+}
+func (f *fakeTelegram) SendReadWindowRevoked(string, string) error {
+	f.revoked++
+	return nil
+}
+func (f *fakeTelegram) SendReadWriteWindowRevoked(writegrant.Window, string, int) error {
 	f.revoked++
 	return nil
 }
@@ -150,7 +166,7 @@ func newWriteHarness(t *testing.T, existing ...string) *writeHarness {
 	requests := store.New()
 	cfg := &config.Config{
 		WebhookBaseURL: "http://gate", RequestTTL: 15 * time.Minute, AutoApproveTTL: 30 * time.Minute,
-		WriteRequestTTL: time.Hour, WriteWindowTTL: 15 * time.Minute, WriteFollowUpTTL: 15 * time.Minute, WriteReminderBefore: 10 * time.Minute,
+		WriteRequestTTL: time.Hour, WriteWindowTTL: 30 * time.Minute, WriteFollowUpTTL: 15 * time.Minute, WriteReminderBefore: 10 * time.Minute,
 	}
 	h := New(requests, opconnect.New(server.URL, "token"), tg, cfg, autosession.NewStore())
 	return &writeHarness{t: t, h: h, tg: tg, store: requests, connect: fc}
@@ -208,8 +224,8 @@ func TestWordPressScenarioNeedsOneTapWithWriteWindow(t *testing.T) {
 	wh := newWriteHarness(t)
 
 	code, seed, body := wh.submit(writeBody("mac-server", "agent-1", "WordPress.org 2FA (nerveband)", "create", `{"otp":"JBSWY3DPEHPK3PXP"}`), agentAddr)
-	if code != http.StatusAccepted || wh.tg.sends != 1 || wh.tg.sentWindow != 15*time.Minute {
-		t.Fatalf("seed submit code=%d sends=%d window=%s body=%s", code, wh.tg.sends, wh.tg.sentWindow, body)
+	if code != http.StatusAccepted || wh.tg.sends != 1 || wh.tg.sentWindows.Write != 30*time.Minute {
+		t.Fatalf("seed submit code=%d sends=%d windows=%+v body=%s", code, wh.tg.sends, wh.tg.sentWindows, body)
 	}
 	wh.tap("approve_writes", seed.Token) // the only tap
 	if wh.tg.windowEdits != 1 || wh.status(seed.Token) != models.StatusApproved {
@@ -330,7 +346,7 @@ func TestRevokeClosesWindowAndItsFollowUps(t *testing.T) {
 		t.Fatal("writes were auto-approved after the window was revoked")
 	}
 	wh.h.HandleTelegramAction("cb", "revoke_window:"+approved.WriteWindowID, "nerveband")
-	if last := wh.tg.answers[len(wh.tg.answers)-1]; last != "Write window already closed" {
+	if last := wh.tg.answers[len(wh.tg.answers)-1]; last != "Window already closed" {
 		t.Fatalf("second revoke answer = %q", last)
 	}
 }
@@ -476,12 +492,12 @@ type fakePushWard struct {
 	onAnswer  func(data, approver string)
 }
 
-func (f *fakePushWard) SendApprovalRequest(req *models.ApprovalRequest, _ time.Duration) (string, error) {
+func (f *fakePushWard) SendApprovalRequest(req *models.ApprovalRequest, _ models.WindowTTLs) (string, error) {
 	slug := "sg-" + req.ID
 	f.sent = append(f.sent, slug)
 	return slug, nil
 }
-func (f *fakePushWard) UpdateApprovalRequest(string, *models.ApprovalRequest, time.Duration) error {
+func (f *fakePushWard) UpdateApprovalRequest(string, *models.ApprovalRequest, models.WindowTTLs) error {
 	return nil
 }
 func (f *fakePushWard) WatchApproval(_ *models.ApprovalRequest, _ string, onAnswer func(data, approver string)) {
@@ -499,6 +515,12 @@ func (f *fakePushWard) SendWriteAutoApproved(*models.ApprovalRequest, writegrant
 }
 func (f *fakePushWard) SendReminder(*models.ApprovalRequest) error { return nil }
 func (f *fakePushWard) SendWindowRevoked(writegrant.Window, string, int) error {
+	return nil
+}
+func (f *fakePushWard) SendReadWindowRevoked(string, string) error {
+	return nil
+}
+func (f *fakePushWard) SendReadWriteWindowRevoked(writegrant.Window, string, int) error {
 	return nil
 }
 func (f *fakePushWard) SendWriteBlocked(*models.ApprovalRequest, string) error { return nil }

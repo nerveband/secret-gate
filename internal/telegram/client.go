@@ -140,14 +140,13 @@ func New(token string, chatID int64) *Client {
 }
 
 // SendApprovalRequest sends an approval request message with approve/deny buttons.
-// windowTTL is the length of the window the approver may open from this
-// request: the read window for reads, the write window for writes.
-func (c *Client) SendApprovalRequest(req *models.ApprovalRequest, webhookBaseURL string, windowTTL time.Duration) (int, error) {
+// ttls configures the timed windows offered on the approval card.
+func (c *Client) SendApprovalRequest(req *models.ApprovalRequest, webhookBaseURL string, ttls models.WindowTTLs) (int, error) {
 	return c.sendMessage(SendMessageRequest{
 		ChatID:      c.chatID,
 		Text:        approvalMessage(req),
 		ParseMode:   "HTML",
-		ReplyMarkup: approvalKeyboard(req, windowTTL),
+		ReplyMarkup: approvalKeyboard(req, ttls),
 	})
 }
 
@@ -338,7 +337,7 @@ func operationVerb(operation string) string {
 	return "Create"
 }
 
-func approvalKeyboard(req *models.ApprovalRequest, windowTTL time.Duration) *InlineKeyboardMarkup {
+func approvalKeyboard(req *models.ApprovalRequest, ttls models.WindowTTLs) *InlineKeyboardMarkup {
 	deny := []InlineKeyboardButton{{Text: "❌ Deny", CallbackData: "deny:" + req.ID}}
 	if req.AwaitingOwner() && req.EntryURL != "" {
 		return &InlineKeyboardMarkup{InlineKeyboard: [][]InlineKeyboardButton{{{Text: "✍️ Enter values", URL: req.EntryURL}}, deny}}
@@ -348,19 +347,40 @@ func approvalKeyboard(req *models.ApprovalRequest, windowTTL time.Duration) *Inl
 		approveText = "✅ Approve " + req.Context.Amount
 	}
 	approveRow := []InlineKeyboardButton{{Text: approveText, CallbackData: "approve:" + req.ID}}
-	switch {
-	case req.Sensitive:
-	case windowTTL <= 0:
-	case !req.IsWrite():
-		approveRow = append(approveRow, InlineKeyboardButton{Text: "✅ Approve " + formatDurationLabel(windowTTL), CallbackData: "approve_window:" + req.ID})
-	default:
-		approveRow = append(approveRow, InlineKeyboardButton{Text: "✅ Approve + writes " + formatDurationLabel(windowTTL), CallbackData: "approve_writes:" + req.ID})
+	rows := [][]InlineKeyboardButton{}
+	if req.Sensitive || (ttls.Read <= 0 && ttls.Write <= 0) {
+		rows = append(rows, approveRow, deny)
+		return &InlineKeyboardMarkup{InlineKeyboard: rows}
 	}
-	return &InlineKeyboardMarkup{InlineKeyboard: [][]InlineKeyboardButton{approveRow, deny}}
+	if !req.IsWrite() && ttls.Read > 0 {
+		approveRow = append(approveRow, InlineKeyboardButton{
+			Text:         "✅ Allow reads " + formatDurationLabel(ttls.Read),
+			CallbackData: "approve_window:" + req.ID,
+		})
+	}
+	rows = append(rows, approveRow)
+	if ttls.Write > 0 {
+		rows = append(rows, []InlineKeyboardButton{{
+			Text:         "✅ Allow writes for " + formatForDuration(ttls.Write),
+			CallbackData: "approve_writes:" + req.ID,
+		}})
+	}
+	if rw := ttls.ReadWrite(); rw > 0 {
+		rows = append(rows, []InlineKeyboardButton{{
+			Text:         "✅ Allow reads + writes for " + formatForDuration(rw),
+			CallbackData: "approve_read_write:" + req.ID,
+		}})
+	}
+	rows = append(rows, deny)
+	return &InlineKeyboardMarkup{InlineKeyboard: rows}
 }
 
 func revokeKeyboard(windowID string) *InlineKeyboardMarkup {
-	return &InlineKeyboardMarkup{InlineKeyboard: [][]InlineKeyboardButton{{{Text: "🛑 Revoke write window", CallbackData: "revoke_window:" + windowID}}}}
+	return revokeKeyboardWithLabel(windowID, "🛑 Revoke write window")
+}
+
+func revokeKeyboardWithLabel(windowID, label string) *InlineKeyboardMarkup {
+	return &InlineKeyboardMarkup{InlineKeyboard: [][]InlineKeyboardButton{{{Text: label, CallbackData: "revoke_window:" + windowID}}}}
 }
 
 // windowScope describes who a write window covers, for the approver.
@@ -372,9 +392,19 @@ func windowScope(scope writegrant.Scope) string {
 	return "new items from " + who + " in \"" + scope.Vault + "\""
 }
 
+func approvedReadWindowMessage(req *models.ApprovalRequest, approver string, expiresAt time.Time) string {
+	return approvedMessage(req, approver, "This request, plus covered reads until "+tz.Clock(expiresAt)+
+		". Does not cover writes, cards, passkeys, files, or Secret Gate credentials.")
+}
+
 func approvedWriteWindowMessage(req *models.ApprovalRequest, approver string, window writegrant.Window) string {
-	return approvedMessage(req, approver, "This request, plus "+windowScope(window.Scope)+" until "+tz.Clock(window.ExpiresAt)+
-		". Updates are covered only for items written under this approval.")
+	return approvedMessage(req, approver, "This request, plus writes ("+windowScope(window.Scope)+") until "+tz.Clock(window.ExpiresAt)+
+		". Updates are covered only for items written under this approval. Does not cover reads.")
+}
+
+func approvedReadWriteWindowMessage(req *models.ApprovalRequest, approver string, window writegrant.Window) string {
+	return approvedMessage(req, approver, "This request, plus covered reads and writes ("+windowScope(window.Scope)+") until "+tz.Clock(window.ExpiresAt)+
+		". Write updates are covered only for items written under this approval. Excludes cards, passkeys, files, and Secret Gate credentials.")
 }
 
 func autoApprovedWriteMessage(req *models.ApprovalRequest, match writegrant.Match) string {
@@ -407,6 +437,17 @@ func expiredMessage(req *models.ApprovalRequest) string {
 
 func windowRevokedMessage(window writegrant.Window, revoker string, dropped int) string {
 	return "🛑 Write window revoked by @" + html.EscapeString(revoker) + "\n\nScope: " + html.EscapeString(windowScope(window.Scope)) +
+		fmt.Sprintf("\nFollow-up grants removed: %d", dropped) +
+		"\nOpened by request: <code>" + html.EscapeString(window.SourceRequestID) + "</code>"
+}
+
+func readWindowRevokedMessage(windowID, revoker string) string {
+	return "🛑 Read window revoked by @" + html.EscapeString(revoker) +
+		"\nWindow: <code>" + html.EscapeString(windowID) + "</code>"
+}
+
+func readWriteWindowRevokedMessage(window writegrant.Window, revoker string, dropped int) string {
+	return "🛑 Reads + writes window revoked by @" + html.EscapeString(revoker) + "\n\nWrite scope: " + html.EscapeString(windowScope(window.Scope)) +
 		fmt.Sprintf("\nFollow-up grants removed: %d", dropped) +
 		"\nOpened by request: <code>" + html.EscapeString(window.SourceRequestID) + "</code>"
 }
@@ -490,13 +531,34 @@ func formatDurationLabel(d time.Duration) string {
 	return d.String()
 }
 
+func formatForDuration(d time.Duration) string {
+	if d <= 0 {
+		return "window"
+	}
+	if d%time.Hour == 0 {
+		h := int(d / time.Hour)
+		if h == 1 {
+			return "1 hour"
+		}
+		return fmt.Sprintf("%d hours", h)
+	}
+	if d%time.Minute == 0 {
+		return fmt.Sprintf("%d min", int(d/time.Minute))
+	}
+	return d.String()
+}
+
 // SendAutoApprovedNotification sends an audit message for a request covered by an approval session.
 func (c *Client) SendAutoApprovedNotification(req *models.ApprovalRequest, approver string, expiresAt time.Time) error {
-	_, err := c.sendMessage(SendMessageRequest{
+	msgReq := SendMessageRequest{
 		ChatID:    c.chatID,
 		Text:      approvedMessage(req, approver, "Until "+tz.Clock(expiresAt)),
 		ParseMode: "HTML",
-	})
+	}
+	if req.WriteWindowID != "" {
+		msgReq.ReplyMarkup = revokeKeyboardWithLabel(req.WriteWindowID, "🛑 Revoke window")
+	}
+	_, err := c.sendMessage(msgReq)
 	return err
 }
 
@@ -511,14 +573,26 @@ func (c *Client) UpdateMessageDenied(messageID int, req *models.ApprovalRequest,
 }
 
 // UpdateApprovalRequest refreshes the original actionable request after renewal.
-func (c *Client) UpdateApprovalRequest(messageID int, req *models.ApprovalRequest, windowTTL time.Duration) error {
-	return c.editMessage(messageID, approvalMessage(req), approvalKeyboard(req, windowTTL))
+func (c *Client) UpdateApprovalRequest(messageID int, req *models.ApprovalRequest, ttls models.WindowTTLs) error {
+	return c.editMessage(messageID, approvalMessage(req), approvalKeyboard(req, ttls))
 }
 
-// UpdateMessageApprovedWriteWindow marks a write approved with a write window
+// UpdateMessageApprovedReadWindow marks a read approved with a read window
+// and keeps a revoke button on the message.
+func (c *Client) UpdateMessageApprovedReadWindow(messageID int, req *models.ApprovalRequest, approver, windowID string, expiresAt time.Time) error {
+	return c.editMessage(messageID, approvedReadWindowMessage(req, approver, expiresAt), revokeKeyboardWithLabel(windowID, "🛑 Revoke read window"))
+}
+
+// UpdateMessageApprovedWriteWindow marks a request approved with a write window
 // and keeps a revoke button on the message.
 func (c *Client) UpdateMessageApprovedWriteWindow(messageID int, req *models.ApprovalRequest, approver string, window writegrant.Window) error {
 	return c.editMessage(messageID, approvedWriteWindowMessage(req, approver, window), revokeKeyboard(window.ID))
+}
+
+// UpdateMessageApprovedReadWriteWindow marks a request approved with both a read
+// and a write window and keeps a single revoke button on the message.
+func (c *Client) UpdateMessageApprovedReadWriteWindow(messageID int, req *models.ApprovalRequest, approver string, window writegrant.Window) error {
+	return c.editMessage(messageID, approvedReadWriteWindowMessage(req, approver, window), revokeKeyboardWithLabel(window.ID, "🛑 Revoke reads + writes window"))
 }
 
 // SendWriteAutoApproved posts the audit message for a write covered by a
@@ -550,6 +624,16 @@ func (c *Client) UpdateMessageExpired(messageID int, req *models.ApprovalRequest
 // SendWindowRevoked confirms that a write window was closed.
 func (c *Client) SendWindowRevoked(window writegrant.Window, revoker string, dropped int) error {
 	return c.sendText(windowRevokedMessage(window, revoker, dropped))
+}
+
+// SendReadWindowRevoked confirms that a read window was closed.
+func (c *Client) SendReadWindowRevoked(windowID, revoker string) error {
+	return c.sendText(readWindowRevokedMessage(windowID, revoker))
+}
+
+// SendReadWriteWindowRevoked confirms that a combined reads + writes window was closed.
+func (c *Client) SendReadWriteWindowRevoked(window writegrant.Window, revoker string, dropped int) error {
+	return c.sendText(readWriteWindowRevokedMessage(window, revoker, dropped))
 }
 
 func (c *Client) sendMessage(msgReq SendMessageRequest) (int, error) {

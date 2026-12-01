@@ -26,11 +26,11 @@ func TestSilentModeSendsWithoutAPush(t *testing.T) {
 	c.SetSilent(func() bool { return silent })
 
 	req := &models.ApprovalRequest{ID: "r1", SecretName: "k", Vault: "V", ExpiresAt: time.Now().Add(time.Minute), Secrets: []models.SecretRequest{{SecretName: "k"}}}
-	if _, err := c.SendApprovalRequest(req, "http://x", time.Minute); err != nil {
+	if _, err := c.SendApprovalRequest(req, "http://x", models.WindowTTLs{Read: time.Minute, Write: time.Minute}); err != nil {
 		t.Fatal(err)
 	}
 	silent = true
-	if _, err := c.SendApprovalRequest(req, "http://x", time.Minute); err != nil {
+	if _, err := c.SendApprovalRequest(req, "http://x", models.WindowTTLs{Read: time.Minute, Write: time.Minute}); err != nil {
 		t.Fatal(err)
 	}
 	if _, err := c.Send("hello", nil); err != nil {
@@ -48,11 +48,13 @@ func TestApprovalCardsHaveNoWindowButtonWhileTapWindowsAreOff(t *testing.T) {
 	read := &models.ApprovalRequest{ID: "r", Secrets: []models.SecretRequest{{SecretName: "k"}}}
 	write := &models.ApprovalRequest{ID: "w", Mutations: []models.ItemMutation{{Item: "k", Operation: "create"}}}
 	for _, req := range []*models.ApprovalRequest{read, write} {
-		if row := approvalKeyboard(req, 0).InlineKeyboard[0]; len(row) != 1 {
-			t.Fatalf("%s: tap windows off must leave only Approve once, got %d buttons", req.ID, len(row))
+		kbOff := approvalKeyboard(req, models.WindowTTLs{})
+		if len(kbOff.InlineKeyboard) != 2 || len(kbOff.InlineKeyboard[0]) != 1 {
+			t.Fatalf("%s: tap windows off must leave only Approve once + Deny, got %#v", req.ID, kbOff.InlineKeyboard)
 		}
-		if row := approvalKeyboard(req, 30*time.Minute).InlineKeyboard[0]; len(row) != 2 {
-			t.Fatalf("%s: tap windows on must offer a window, got %d buttons", req.ID, len(row))
+		kbOn := approvalKeyboard(req, models.WindowTTLs{Read: 30 * time.Minute, Write: 30 * time.Minute})
+		if len(kbOn.InlineKeyboard) < 4 {
+			t.Fatalf("%s: tap windows on must offer write and read+write windows, got %#v", req.ID, kbOn.InlineKeyboard)
 		}
 	}
 }
