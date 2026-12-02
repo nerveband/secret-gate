@@ -219,7 +219,7 @@ func PanelMessage(open []WindowView, readMinutes, writeMinutes int, owner bool) 
 	var rows [][]InlineKeyboardButton
 	if owner {
 		rows = append(rows, []InlineKeyboardButton{
-			button(fmt.Sprintf("🔓 Allow reads for %d min", readMinutes), CBOpen+":0"),
+			button(fmt.Sprintf("🔓 Open reads %dm", readMinutes), CBOpen+":0"),
 		})
 		if writeMinutes > 0 {
 			rwMinutes := readMinutes
@@ -227,8 +227,8 @@ func PanelMessage(open []WindowView, readMinutes, writeMinutes int, owner bool) 
 				rwMinutes = writeMinutes
 			}
 			rows = append(rows,
-				[]InlineKeyboardButton{button(fmt.Sprintf("✍️ Allow writes for %d min", writeMinutes), CBOpen+":writes:0")},
-				[]InlineKeyboardButton{button(fmt.Sprintf("🔓 Allow reads + writes for %d min", rwMinutes), CBOpen+":reads_writes:0")},
+				[]InlineKeyboardButton{button(fmt.Sprintf("✍️ Open writes %dm", writeMinutes), CBOpen+":writes:0")},
+				[]InlineKeyboardButton{button(fmt.Sprintf("🔓 Reads + writes %dm", rwMinutes), CBOpen+":reads_writes:0")},
 			)
 		}
 		rows = append(rows, []InlineKeyboardButton{button("🛑 Close all", CBCloseAll+":x"), button("📋 Pending", CBPending+":x")})
@@ -363,7 +363,11 @@ func WindowListMessage(ws []WindowView, tap ...TapWindowView) (string, *InlineKe
 		}
 		b.WriteString(fmt.Sprintf("%s%s until %s (<code>%s</code>)\n",
 			modeTitle(tw.Mode), vault, clock(tw.ExpiresAt), esc(tw.ID)))
-		rows = append(rows, []InlineKeyboardButton{button("🛑 Revoke "+strings.ToLower(modeTitle(tw.Mode)), "revoke_window:"+tw.ID)})
+		btnLabel := "🛑 Revoke " + strings.ToLower(modeTitle(tw.Mode))
+		if tw.Mode == "reads_writes" {
+			btnLabel = "🛑 Revoke R+W"
+		}
+		rows = append(rows, []InlineKeyboardButton{button(btnLabel, "revoke_window:"+tw.ID)})
 	}
 	return strings.TrimRight(b.String(), "\n"), &InlineKeyboardMarkup{InlineKeyboard: rows}
 }

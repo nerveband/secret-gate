@@ -186,10 +186,10 @@ func TestApproverAPIReadWriteAndWritesOnly30MinWindowsAndRevoke(t *testing.T) {
 	for _, o := range view1.Options {
 		optLabels[o.ID] = o.Label
 	}
-	if optLabels["approve_writes"] != "Allow writes for 30 min" {
+	if optLabels["approve_writes"] != "Writes 30m" {
 		t.Fatalf("approve_writes option = %q, options = %+v", optLabels["approve_writes"], view1.Options)
 	}
-	if optLabels["approve_read_write"] != "Allow reads + writes for 30 min" {
+	if optLabels["approve_read_write"] != "Reads + writes 30m" {
 		t.Fatalf("approve_read_write option = %q, options = %+v", optLabels["approve_read_write"], view1.Options)
 	}
 

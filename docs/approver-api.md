@@ -82,8 +82,8 @@ Opens a Server-Sent Events stream (`Content-Type: text/event-stream`).
   ],
   "options": [
     { "id": "approve", "label": "Approve", "style": "primary" },
-    { "id": "approve_writes", "label": "Allow writes for 30 min", "style": "secondary" },
-    { "id": "approve_read_write", "label": "Allow reads + writes for 30 min", "style": "secondary" },
+    { "id": "approve_writes", "label": "Writes 30m", "style": "secondary" },
+    { "id": "approve_read_write", "label": "Reads + writes 30m", "style": "secondary" },
     { "id": "deny", "label": "Deny", "style": "destructive" }
   ],
   "requested_at": "2026-10-27T17:20:00Z",

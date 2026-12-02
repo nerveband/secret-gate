@@ -275,13 +275,13 @@ func (h *Handler) toApprovalView(req *models.ApprovalRequest) ApprovalView {
 		}
 		if !req.Sensitive && !req.AwaitingOwner() {
 			if !req.IsWrite() && ttls.Read > 0 {
-				options = append(options, ApprovalOption{ID: "approve_window", Label: "Allow reads for " + longDuration(ttls.Read), Style: "secondary"})
+				options = append(options, ApprovalOption{ID: "approve_window", Label: "Reads " + shortDuration(ttls.Read), Style: "secondary"})
 			}
 			if ttls.Write > 0 {
-				options = append(options, ApprovalOption{ID: "approve_writes", Label: "Allow writes for " + longDuration(ttls.Write), Style: "secondary"})
+				options = append(options, ApprovalOption{ID: "approve_writes", Label: "Writes " + shortDuration(ttls.Write), Style: "secondary"})
 			}
 			if rw := ttls.ReadWrite(); rw > 0 {
-				options = append(options, ApprovalOption{ID: "approve_read_write", Label: "Allow reads + writes for " + longDuration(rw), Style: "secondary"})
+				options = append(options, ApprovalOption{ID: "approve_read_write", Label: "Reads + writes " + shortDuration(rw), Style: "secondary"})
 			}
 		}
 		options = append(options, ApprovalOption{ID: "deny", Label: "Deny", Style: "destructive"})
@@ -365,16 +365,12 @@ func cardItemName(req *models.ApprovalRequest) string {
 	return ""
 }
 
-func longDuration(d time.Duration) string {
+func shortDuration(d time.Duration) string {
 	if d%time.Hour == 0 {
-		h := int(d / time.Hour)
-		if h == 1 {
-			return "1 hour"
-		}
-		return fmt.Sprintf("%d hours", h)
+		return fmt.Sprintf("%dh", int(d/time.Hour))
 	}
 	if d%time.Minute == 0 {
-		return fmt.Sprintf("%d min", int(d/time.Minute))
+		return fmt.Sprintf("%dm", int(d/time.Minute))
 	}
 	return d.String()
 }

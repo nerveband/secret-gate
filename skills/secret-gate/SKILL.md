@@ -105,7 +105,7 @@ taps down:
 - An update to an item you just wrote (for example recovery codes added to
   a new 2FA item) is approved automatically for 15 minutes, from the same
   machine and agent only. Other updates still need a tap.
-- If the approver tapped `Allow writes for 30 min` or `Allow reads + writes for 30 min`,
+- If the approver tapped `Writes 30m` or `Reads + writes 30m` (`R+W 30m` on PushWard),
   new items you create in the same vault during that 30-minute window are approved
   automatically and audited in Telegram. Updates to existing items still need a tap.
   Do not rely on a window: it expires server-side and can be revoked at any time.

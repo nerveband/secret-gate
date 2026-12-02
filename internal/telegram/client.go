@@ -346,28 +346,28 @@ func approvalKeyboard(req *models.ApprovalRequest, ttls models.WindowTTLs) *Inli
 	if req.Context.Amount != "" && !req.IsWrite() {
 		approveText = "✅ Approve " + req.Context.Amount
 	}
-	approveRow := []InlineKeyboardButton{{Text: approveText, CallbackData: "approve:" + req.ID}}
-	rows := [][]InlineKeyboardButton{}
+	// Each button gets its own full-width row with a concise label so nothing
+	// truncates on narrow phone screens or larger font sizes.
+	rows := [][]InlineKeyboardButton{{{Text: approveText, CallbackData: "approve:" + req.ID}}}
 	if req.Sensitive || (ttls.Read <= 0 && ttls.Write <= 0) {
-		rows = append(rows, approveRow, deny)
+		rows = append(rows, deny)
 		return &InlineKeyboardMarkup{InlineKeyboard: rows}
 	}
 	if !req.IsWrite() && ttls.Read > 0 {
-		approveRow = append(approveRow, InlineKeyboardButton{
-			Text:         "✅ Allow reads " + formatDurationLabel(ttls.Read),
+		rows = append(rows, []InlineKeyboardButton{{
+			Text:         "✅ Reads " + formatDurationLabel(ttls.Read),
 			CallbackData: "approve_window:" + req.ID,
-		})
+		}})
 	}
-	rows = append(rows, approveRow)
 	if ttls.Write > 0 {
 		rows = append(rows, []InlineKeyboardButton{{
-			Text:         "✅ Allow writes for " + formatForDuration(ttls.Write),
+			Text:         "✅ Writes " + formatDurationLabel(ttls.Write),
 			CallbackData: "approve_writes:" + req.ID,
 		}})
 	}
 	if rw := ttls.ReadWrite(); rw > 0 {
 		rows = append(rows, []InlineKeyboardButton{{
-			Text:         "✅ Allow reads + writes for " + formatForDuration(rw),
+			Text:         "✅ Reads + writes " + formatDurationLabel(rw),
 			CallbackData: "approve_read_write:" + req.ID,
 		}})
 	}
@@ -531,23 +531,6 @@ func formatDurationLabel(d time.Duration) string {
 	return d.String()
 }
 
-func formatForDuration(d time.Duration) string {
-	if d <= 0 {
-		return "window"
-	}
-	if d%time.Hour == 0 {
-		h := int(d / time.Hour)
-		if h == 1 {
-			return "1 hour"
-		}
-		return fmt.Sprintf("%d hours", h)
-	}
-	if d%time.Minute == 0 {
-		return fmt.Sprintf("%d min", int(d/time.Minute))
-	}
-	return d.String()
-}
-
 // SendAutoApprovedNotification sends an audit message for a request covered by an approval session.
 func (c *Client) SendAutoApprovedNotification(req *models.ApprovalRequest, approver string, expiresAt time.Time) error {
 	msgReq := SendMessageRequest{
@@ -592,7 +575,7 @@ func (c *Client) UpdateMessageApprovedWriteWindow(messageID int, req *models.App
 // UpdateMessageApprovedReadWriteWindow marks a request approved with both a read
 // and a write window and keeps a single revoke button on the message.
 func (c *Client) UpdateMessageApprovedReadWriteWindow(messageID int, req *models.ApprovalRequest, approver string, window writegrant.Window) error {
-	return c.editMessage(messageID, approvedReadWriteWindowMessage(req, approver, window), revokeKeyboardWithLabel(window.ID, "🛑 Revoke reads + writes window"))
+	return c.editMessage(messageID, approvedReadWriteWindowMessage(req, approver, window), revokeKeyboardWithLabel(window.ID, "🛑 Revoke R+W window"))
 }
 
 // SendWriteAutoApproved posts the audit message for a write covered by a

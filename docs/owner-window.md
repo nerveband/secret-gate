@@ -42,7 +42,7 @@ Only the approver (`TELEGRAM_APPROVER_USER_ID`, which defaults to `TELEGRAM_CHAT
 | `/set <name> <value>` | Changes a setting. `default` clears the change. |
 | `/help` | Lists the commands (also in Telegram's `/` menu). |
 
-**Opening a window is two taps.** Tap "🔓 Allow reads for 30 min", "✍️ Allow writes for 30 min", or "🔓 Allow reads + writes for 30 min" on the pinned panel (or send `/open [reads|writes|rw]`). A confirm card arrives with the vault, mode, what is covered and excluded, the budget, and the end time. Tap "✅ Open until 2:35 PM". The card has a single-use nonce, bound to your account and that message, and expires after 2 minutes. The card then becomes the window card with a "🛑 Close now" button and a running counter. Covered reads send a short audit message on the first read of each item (later reads of that item move the counter); every covered write sends a fail-closed audit message with the same close button.
+**Opening a window is two taps.** Tap "🔓 Open reads 30m", "✍️ Open writes 30m", or "🔓 Reads + writes 30m" on the pinned panel (or send `/open [reads|writes|rw]`). A confirm card arrives with the vault, mode, what is covered and excluded, the budget, and the end time. Tap "✅ Open until 2:35 PM". The card has a single-use nonce, bound to your account and that message, and expires after 2 minutes. The card then becomes the window card with a "🛑 Close now" button and a running counter. Covered reads send a short audit message on the first read of each item (later reads of that item move the counter); every covered write sends a fail-closed audit message with the same close button.
 
 ### Alerts: on, silent, off
 

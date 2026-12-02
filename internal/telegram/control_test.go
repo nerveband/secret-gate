@@ -181,3 +181,21 @@ func TestOffModeWithNoOtherChannelIsExplainedOnThePanel(t *testing.T) {
 		t.Fatalf("panel should say off is acting as silent:\n%s", text)
 	}
 }
+
+func TestPanelButtonsStayWithinMobileWidthLimits(t *testing.T) {
+	_, kb := PanelMessage(nil, 30, 30, true)
+	for _, row := range kb.InlineKeyboard {
+		for _, b := range row {
+			maxLen := 24
+			if len(row) == 2 {
+				maxLen = 14
+			}
+			if len([]rune(b.Text)) > maxLen {
+				t.Errorf("panel button %q (row len %d) exceeds %d runes and may truncate on phones", b.Text, len(row), maxLen)
+			}
+			if len(b.CallbackData) > 64 {
+				t.Errorf("callback data %q exceeds Telegram 64-byte limit", b.CallbackData)
+			}
+		}
+	}
+}

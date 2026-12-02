@@ -219,7 +219,7 @@ echo '{"items":[{"item":"Play key","operation":"create","fields":{"credential":"
   | secret-gate write batch --vault "AI Agents" --reason "store release credentials" --stdin
 ```
 
-Write approvals offer `Approve once`, `Allow writes for 30 min`, `Allow reads + writes for 30 min`,
+Write approvals offer `Approve once`, `Writes 30m`, `Reads + writes 30m`,
 and `Deny`. Pending writes wait up to an hour, get one reminder ten minutes
 before expiry, and the message changes to "Expired" when the request lapses.
 See [docs/write-ux.md](docs/write-ux.md) for what each approval covers.

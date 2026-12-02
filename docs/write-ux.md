@@ -82,7 +82,7 @@ container restart.
   `mutations[]` with a top-level `vault` and no `secret_name`, so an older
   server rejects it instead of reading it as a read request.
 - **Write window and combined reads + writes window.** Write approvals show `✅ Approve once`,
-  `✅ Allow writes for 30 min`, `✅ Allow reads + writes for 30 min`, and `❌ Deny` (and read approvals also offer the writes and reads + writes options alongside reads). The write window approves new items
+  `✅ Writes 30m`, `✅ Reads + writes 30m`, and `❌ Deny` (and read approvals also offer `✅ Reads 30m`, `✅ Writes 30m`, and `✅ Reads + writes 30m`, each on a full-width row so labels never truncate on phones). The write window approves new items
   (creates) from the same machine, requester IP, Paseo agent ID, and vault for `WRITE_WINDOW_TTL` (default 30 min).
   Updates are covered only for items written under the window (via the
   follow-up rule). A reads + writes window opens both the read window and the scoped write window with one shared ID and expiry time so revoking it closes both together. Each covered write posts "✅ Auto-approved write" with the

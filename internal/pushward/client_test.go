@@ -136,8 +136,15 @@ func TestSendApprovalAndWatchAnswer(t *testing.T) {
 	if patched.Content.Template != "approval" || len(patched.Content.Options) != 4 || patched.Content.Options[0].Title != "Approve" {
 		t.Fatalf("patched content = %#v", patched.Content)
 	}
-	if patched.Content.Options[1].ID != "approve_window" || patched.Content.Options[2].ID != "approve_read_write" || patched.Content.Options[3].ID != "deny" {
+	if patched.Content.Options[1].ID != "approve_window" || patched.Content.Options[1].Title != "Reads 30m" ||
+		patched.Content.Options[2].ID != "approve_read_write" || patched.Content.Options[2].Title != "R+W 30m" ||
+		patched.Content.Options[3].ID != "deny" {
 		t.Fatalf("read options = %#v", patched.Content.Options)
+	}
+	for _, o := range patched.Content.Options {
+		if len([]rune(o.Title)) > 12 || o.Icon != "" {
+			t.Fatalf("4-button PushWard option may truncate on Lock Screen: %+v", o)
+		}
 	}
 	if created.Name != "Read Deploy Key" || patched.Content.State != "deploy service" {
 		t.Fatalf("name = %q, state = %q", created.Name, patched.Content.State)
@@ -209,13 +216,18 @@ func TestWriteApprovalOptionsRespectPushWardLimits(t *testing.T) {
 	if len(opts) != 4 {
 		t.Fatalf("write options len = %d, want 4: %+v", len(opts), opts)
 	}
-	wantIDs := []string{"approve", "approve_writes", "approve_read_write", "deny"}
-	for i, want := range wantIDs {
-		if opts[i].ID != want {
-			t.Errorf("opt[%d].ID = %q, want %q", i, opts[i].ID, want)
+	want := []struct{ id, title string }{
+		{"approve", "Approve"},
+		{"approve_writes", "Writes 30m"},
+		{"approve_read_write", "R+W 30m"},
+		{"deny", "Deny"},
+	}
+	for i, w := range want {
+		if opts[i].ID != w.id || opts[i].Title != w.title {
+			t.Errorf("opt[%d] = %+v, want %+v", i, opts[i], w)
 		}
-		if len([]rune(opts[i].Title)) > 24 {
-			t.Errorf("opt[%d].Title %q exceeds 24-rune PushWard limit", i, opts[i].Title)
+		if len([]rune(opts[i].Title)) > 12 || opts[i].Icon != "" {
+			t.Errorf("opt[%d] may truncate on Lock Screen: %+v", i, opts[i])
 		}
 	}
 }

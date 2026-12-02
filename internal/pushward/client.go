@@ -521,51 +521,55 @@ func approvalOptions(req *models.ApprovalRequest, ttls models.WindowTTLs) []acti
 		}
 		return []activityOption{{ID: "approve", Title: title, Style: "primary", Icon: "checkmark.circle.fill"}, deny}
 	}
-	// PushWard's approval template allows at most 4 options (max 24 chars each).
-	opts := []activityOption{{ID: "approve", Title: "Approve", Style: "primary", Icon: "checkmark.circle.fill"}}
+	// PushWard's approval template fits 4 compact buttons on the Lock Screen;
+	// keep labels short (<= 11 chars) and omit icons on multi-option cards so
+	// button text never truncates.
+	hasWindows := (!req.IsWrite() && ttls.Read > 0) || ttls.Write > 0
+	if !hasWindows {
+		return []activityOption{
+			{ID: "approve", Title: "Approve", Style: "primary", Icon: "checkmark.circle.fill"},
+			deny,
+		}
+	}
+	opts := []activityOption{{ID: "approve", Title: "Approve", Style: "primary"}}
 	if !req.IsWrite() {
 		if ttls.Read > 0 {
 			opts = append(opts, activityOption{
 				ID:    "approve_window",
-				Title: truncateRunes("Allow reads "+formatDuration(ttls.Read), 24),
+				Title: truncateRunes("Reads "+formatDuration(ttls.Read), 12),
 				Style: "secondary",
-				Icon:  "clock.fill",
 			})
 		}
 		if rw := ttls.ReadWrite(); rw > 0 {
 			opts = append(opts, activityOption{
 				ID:    "approve_read_write",
-				Title: truncateRunes("Reads + writes "+formatDuration(rw), 24),
+				Title: truncateRunes("R+W "+formatDuration(rw), 12),
 				Style: "secondary",
-				Icon:  "clock.badge.checkmark",
 			})
 		} else if ttls.Write > 0 {
 			opts = append(opts, activityOption{
 				ID:    "approve_writes",
-				Title: truncateRunes("Allow writes "+formatDuration(ttls.Write), 24),
+				Title: truncateRunes("Writes "+formatDuration(ttls.Write), 12),
 				Style: "secondary",
-				Icon:  "clock.badge.checkmark",
 			})
 		}
 	} else {
 		if ttls.Write > 0 {
 			opts = append(opts, activityOption{
 				ID:    "approve_writes",
-				Title: truncateRunes("Allow writes "+formatDuration(ttls.Write), 24),
+				Title: truncateRunes("Writes "+formatDuration(ttls.Write), 12),
 				Style: "secondary",
-				Icon:  "clock.badge.checkmark",
 			})
 		}
 		if rw := ttls.ReadWrite(); rw > 0 {
 			opts = append(opts, activityOption{
 				ID:    "approve_read_write",
-				Title: truncateRunes("Reads + writes "+formatDuration(rw), 24),
+				Title: truncateRunes("R+W "+formatDuration(rw), 12),
 				Style: "secondary",
-				Icon:  "lock.open.fill",
 			})
 		}
 	}
-	opts = append(opts, deny)
+	opts = append(opts, activityOption{ID: "deny", Title: "Deny", Style: "destructive"})
 	return opts
 }
 

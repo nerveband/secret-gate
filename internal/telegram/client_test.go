@@ -43,23 +43,31 @@ func TestSendApprovalRequestIncludesAutoApproveButton(t *testing.T) {
 		t.Fatalf("SendApprovalRequest: %v", err)
 	}
 
-	if len(sent.ReplyMarkup.InlineKeyboard) != 4 {
-		t.Fatalf("expected four keyboard rows, got %#v", sent.ReplyMarkup.InlineKeyboard)
+	if len(sent.ReplyMarkup.InlineKeyboard) != 5 {
+		t.Fatalf("expected five full-width keyboard rows, got %#v", sent.ReplyMarkup.InlineKeyboard)
 	}
-	button := sent.ReplyMarkup.InlineKeyboard[0][1]
-	if button.Text != "✅ Allow reads 30m" {
-		t.Fatalf("auto-approve button text = %q, want Allow reads 30m", button.Text)
+	button := sent.ReplyMarkup.InlineKeyboard[1][0]
+	if button.Text != "✅ Reads 30m" {
+		t.Fatalf("auto-approve button text = %q, want ✅ Reads 30m", button.Text)
 	}
 	if button.CallbackData != "approve_window:request-id" {
 		t.Fatalf("auto-approve callback = %q, want approve_window:request-id", button.CallbackData)
 	}
-	writesBtn := sent.ReplyMarkup.InlineKeyboard[1][0]
-	if writesBtn.Text != "✅ Allow writes for 30 min" || writesBtn.CallbackData != "approve_writes:request-id" {
+	writesBtn := sent.ReplyMarkup.InlineKeyboard[2][0]
+	if writesBtn.Text != "✅ Writes 30m" || writesBtn.CallbackData != "approve_writes:request-id" {
 		t.Fatalf("writes button = %+v", writesBtn)
 	}
-	rwBtn := sent.ReplyMarkup.InlineKeyboard[2][0]
-	if rwBtn.Text != "✅ Allow reads + writes for 30 min" || rwBtn.CallbackData != "approve_read_write:request-id" {
+	rwBtn := sent.ReplyMarkup.InlineKeyboard[3][0]
+	if rwBtn.Text != "✅ Reads + writes 30m" || rwBtn.CallbackData != "approve_read_write:request-id" {
 		t.Fatalf("reads+writes button = %+v", rwBtn)
+	}
+	for _, row := range sent.ReplyMarkup.InlineKeyboard {
+		if len(row) != 1 {
+			t.Fatalf("approval buttons must each use a full-width row so labels never truncate: %+v", row)
+		}
+		if len([]rune(row[0].Text)) > 24 {
+			t.Fatalf("button label %q is too long and may truncate on phones", row[0].Text)
+		}
 	}
 	if sent.ParseMode != "HTML" {
 		t.Fatalf("parse mode = %q, want HTML", sent.ParseMode)
@@ -93,8 +101,8 @@ func TestWriteApprovalOffersWriteWindowNotReadWindow(t *testing.T) {
 	}
 	rows := sent.ReplyMarkup.InlineKeyboard
 	if len(rows) != 4 || rows[0][0].CallbackData != "approve:write-id" ||
-		rows[1][0].CallbackData != "approve_writes:write-id" || rows[1][0].Text != "✅ Allow writes for 30 min" ||
-		rows[2][0].CallbackData != "approve_read_write:write-id" || rows[2][0].Text != "✅ Allow reads + writes for 30 min" ||
+		rows[1][0].CallbackData != "approve_writes:write-id" || rows[1][0].Text != "✅ Writes 30m" ||
+		rows[2][0].CallbackData != "approve_read_write:write-id" || rows[2][0].Text != "✅ Reads + writes 30m" ||
 		rows[3][0].CallbackData != "deny:write-id" {
 		t.Fatalf("write approval keyboard = %#v", rows)
 	}
