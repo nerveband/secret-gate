@@ -66,3 +66,20 @@ func TestOwnerEntryWriteLinksTheEntryPageInsteadOfApprove(t *testing.T) {
 		t.Fatalf("keyboard = %+v", kb.InlineKeyboard)
 	}
 }
+
+func TestOwnerEntryWriteWithoutLinkOnlyOffersDeny(t *testing.T) {
+	req := &models.ApprovalRequest{
+		ID: "entry",
+		Mutations: []models.ItemMutation{{
+			Operation:   "update",
+			OwnerFields: []string{"fixture field"},
+		}},
+	}
+	rows := approvalKeyboard(req, models.WindowTTLs{Read: time.Minute, Write: time.Minute}).InlineKeyboard
+	if len(rows) != 1 || len(rows[0]) != 1 || rows[0][0].CallbackData != "deny:entry" {
+		t.Fatalf("keyboard = %+v, want Deny only", rows)
+	}
+	if text := approvalMessage(req); !strings.Contains(text, "The entry link is unavailable") {
+		t.Fatal("approval card should explain the missing entry link")
+	}
+}

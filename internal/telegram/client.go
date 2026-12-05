@@ -159,7 +159,11 @@ func approvalMessage(req *models.ApprovalRequest) string {
 	b.WriteString("Action:\n")
 	b.WriteString(actionDescription(req))
 	if req.AwaitingOwner() {
-		b.WriteString("\n\n✍️ Tap \"Enter values\" to type the requested values on this device (Tailscale). Saving the page approves the write; the agent never sees them.")
+		if req.EntryURL == "" {
+			b.WriteString("\n\nThe entry link is unavailable. Deny this request and ask the agent to resubmit.")
+		} else {
+			b.WriteString("\n\n✍️ Tap \"Enter values\" to type the requested values on this device (Tailscale). Saving the page approves the write; the agent never sees them.")
+		}
 	} else if req.Sensitive {
 		b.WriteString("\n\nCard requests are approved one at a time (no windows).")
 	}
@@ -339,7 +343,10 @@ func operationVerb(operation string) string {
 
 func approvalKeyboard(req *models.ApprovalRequest, ttls models.WindowTTLs) *InlineKeyboardMarkup {
 	deny := []InlineKeyboardButton{{Text: "❌ Deny", CallbackData: "deny:" + req.ID}}
-	if req.AwaitingOwner() && req.EntryURL != "" {
+	if req.AwaitingOwner() {
+		if req.EntryURL == "" {
+			return &InlineKeyboardMarkup{InlineKeyboard: [][]InlineKeyboardButton{deny}}
+		}
 		return &InlineKeyboardMarkup{InlineKeyboard: [][]InlineKeyboardButton{{{Text: "✍️ Enter values", URL: req.EntryURL}}, deny}}
 	}
 	approveText := "✅ Approve once"

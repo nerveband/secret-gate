@@ -14,9 +14,15 @@ On the newer code, the server derives menu eligibility from the resolved vault, 
 
 The reproduced bug was that all three renderers received a positive write duration even when the request had no vault, while the decision endpoints rejected both write-window actions in that case. Give all three renderers the same request-aware durations at delivery and refresh. A request without a resolved vault still offers the read window if eligible. Existing decision rules and grant scope stay the same.
 
+The adjacent review found two more mismatches. Telegram offered ordinary approval buttons on owner-entry requests with a missing entry link, although the decision handler would only accept Deny. Telegram now explains the missing link and offers Deny. The main Compose file also omitted the documented `WRITE_WINDOW_TTL` setting from the container environment. It now forwards the setting, including `0`, with the existing 30-minute default.
+
+Changing tap-window settings updates decision enforcement immediately. Previously delivered cards can continue showing their original buttons until refreshed.
+
 ## Verification
 
 QMD returned no matching notes. The fixture regression failed before the fix because a request without a vault offered both write-window actions. It passed afterward and also checks that a resolved-vault read retains the full menu. The handlers, Telegram, PushWard, and config package tests passed on macOS with fixture loopback access. The service was left running as-is.
+
+The missing-link fixture reproduced the extra Telegram buttons before the fix. The full macOS Go race suite passed, and the Telegram race tests passed after the final message change. The main Compose configuration validated with an isolated fixture and `WRITE_WINDOW_TTL=0`.
 
 ## Reusable Lessons
 
