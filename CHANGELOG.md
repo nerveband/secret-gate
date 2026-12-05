@@ -1,5 +1,16 @@
 # Changelog
 
+## v0.9.3 (2026-12-04)
+
+### Added
+- Approval cards and the Approver API offer writes-only and combined reads + writes windows where eligible. The default write window lasts 30 minutes.
+
+### Fixed
+- Build release binaries and containers with Go 1.27.4 to address GO-2026-6859.
+- Approval cards omit write windows when the request has no resolved vault.
+- Telegram explains missing owner-entry links and offers Deny.
+- The main Compose configuration passes through `WRITE_WINDOW_TTL`, including `0` to disable write windows.
+
 ## v0.9.2 (2026-11-10)
 
 ### Changed
