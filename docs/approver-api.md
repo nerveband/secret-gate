@@ -113,8 +113,8 @@ Request body:
 Valid `action` values (matching `approval.options[].id`):
 - `"approve"`: Approve this single request.
 - `"approve_window"`: Approve this read request and open the read auto-approval window (`AUTO_APPROVE_TTL`, default `30m`). Rejected with `400 unknown_option` on writes, on sensitive card requests, and while tap windows are off (`/set tap_windows off`). The window never covers Secret Gate's own credentials, passkeys, or attachments.
-- `"approve_writes"`: Approve this request and open a scoped write-only window (`WRITE_WINDOW_TTL`, default `30m`) for new items from the same machine, IP, Paseo agent ID, and vault (never covers reads or updates to existing items). Rejected on sensitive requests, when `WRITE_WINDOW_TTL=0`, or while tap windows are off.
-- `"approve_read_write"`: Approve this request and open both a read window and a scoped write window for `min(AUTO_APPROVE_TTL, WRITE_WINDOW_TTL)` (default `30m`). Both share one window ID so revoking the window closes both reads and writes together. Rejected on sensitive requests, when either TTL is `0`, or while tap windows are off.
+- `"approve_writes"`: Approve this request and open a scoped write-only window (`WRITE_WINDOW_TTL`, default `30m`) for new items from the same machine, IP, Paseo agent ID, and vault (never covers reads or updates to existing items). Rejected on sensitive requests, when the request has no vault, when `WRITE_WINDOW_TTL=0`, or while tap windows are off.
+- `"approve_read_write"`: Approve this request and open both a read window and a scoped write window for `min(AUTO_APPROVE_TTL, WRITE_WINDOW_TTL)` (default `30m`). Both share one window ID so revoking the window closes both reads and writes together. Rejected on sensitive requests, when the request has no vault, when either TTL is `0`, or while tap windows are off.
 - `"deny"`: Deny the request and scrub any pending write values from memory.
 
 Responses:
@@ -229,11 +229,11 @@ Subscribe to `GET ${VW_SECRET_GATE_URL}/approvals/events` with `Authorization: B
 
 1. **On `snapshot` / `approval.created` / `approval.updated`**:
    Build an `Alert` in `AlertEngine` without calling the LLM summarizer (the metadata is already structured and concise):
-   - `status`: `"question"` (using `"question"` with `options` lets `ThreadActivityAttributes.ContentState.Ask` render all 3 buttons: `Approve`, `Approve 30m` / `Approve + 15m`, and `Deny`, because `ThreadActivity` already supports up to 3 `options` with `kind: "options"`).
+   - `status`: `"question"`. The approval can have up to five options. If the Live Activity has fewer slots, give the approver access to the full list in the app.
    - `bold`: `approval.title.slice(0, 30)` (e.g. `"Create NAS admin"`).
    - `body`: `${approval.vault} · ${fieldsList}${approval.reason ? `: ${approval.reason}` : ""}`.slice(0, 120).
    - `activity_row`: `approval.title.slice(0, 40)`.
-   - `options`: `approval.options.map(o => ({ id: o.id, label: o.label }))` (`approve`, `approve_window` / `approve_writes`, `deny`).
+   - `options`: `approval.options.map(o => ({ id: o.id, label: o.label }))` (use the options returned for this request).
    - `reply`: `false` (so `other` is omitted and no free-text button is shown on the Live Activity).
    - `spoken_open`: `Secret Gate needs 1Password approval for ${approval.title}.`
    - `spoken_ask`: `${approval.reason || approval.summary}. Say approve, approve window, or deny.`
@@ -253,7 +253,7 @@ When the alert has `secretGateId`:
 1. Map `input`:
    - `input.action === "approve"` -> `sgAction = "approve"`
    - `input.action === "deny"` -> `sgAction = "deny"`
-   - `input.action === "option"` -> `sgAction = input.optionId` (`"approve"`, `"approve_window"`, `"approve_writes"`, or `"deny"`)
+   - `input.action === "option"` -> `sgAction = input.optionId` (forward the option ID supplied by the API, including `"approve_read_write"` when offered)
 2. Send:
    ```ts
    const res = await fetch(`${secretGateUrl}/approvals/${alert.secretGateId}/decide`, {
@@ -277,4 +277,4 @@ When the alert has `secretGateId`:
    }
    ```
 3. Close the alert locally and return `{ confirm: "Done. Approved.", next: "The agent is continuing.", row: `Sent: ${chosenLabel}` }`.
-   - Because `AnswerAlertIntent` in the iPhone Widget extension already calls `POST /v1/alerts/:id/answer` with `{ action: "option", optionId, via: "activity" }`, **zero Swift changes are required** for Lock Screen Live Activity buttons, Dynamic Island buttons, interactive notifications, or CallKit voice approvals to work.
+   - Because `AnswerAlertIntent` in the iPhone Widget extension already calls `POST /v1/alerts/:id/answer` with `{ action: "option", optionId, via: "activity" }`, the same endpoint can handle any approval option exposed by the client.

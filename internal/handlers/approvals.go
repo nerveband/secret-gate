@@ -267,7 +267,7 @@ func (h *Handler) toApprovalView(req *models.ApprovalRequest) ApprovalView {
 	var options []ApprovalOption
 	entryURL := ""
 	if req.Status == models.StatusPending && !req.IsExpired() {
-		ttls := h.windowTTLs()
+		ttls := h.windowTTLs(req)
 		if req.AwaitingOwner() {
 			entryURL = h.entryURL(req)
 		} else {
@@ -544,7 +544,7 @@ func (h *Handler) handleApprovalDecide(w http.ResponseWriter, r *http.Request, i
 		h.writeError(w, http.StatusBadRequest, "unknown_option", "Write windows are not available for this request")
 		return
 	}
-	if action == "approve_read_write" && (h.windowTTLs().ReadWrite() <= 0 || req.Vault == "") {
+	if action == "approve_read_write" && h.windowTTLs(req).ReadWrite() <= 0 {
 		h.writeError(w, http.StatusBadRequest, "unknown_option", "Reads + writes windows are not available for this request")
 		return
 	}

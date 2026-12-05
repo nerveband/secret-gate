@@ -617,15 +617,16 @@ func (h *Handler) precheckFiles(req *models.ApprovalRequest) (int, string, strin
 }
 
 // windowTTLs returns the tap-opened window durations offered on approval cards.
-// Both are zero while tap windows are off.
-func (h *Handler) windowTTLs() models.WindowTTLs {
+// Both are zero while tap windows are off. Write windows require a vault.
+func (h *Handler) windowTTLs(req *models.ApprovalRequest) models.WindowTTLs {
 	if !h.tapWindowsEnabled() {
 		return models.WindowTTLs{}
 	}
-	return models.WindowTTLs{
-		Read:  h.config.AutoApproveTTL,
-		Write: h.config.WriteWindowTTL,
+	ttls := models.WindowTTLs{Read: h.config.AutoApproveTTL}
+	if req.Vault != "" {
+		ttls.Write = h.config.WriteWindowTTL
 	}
+	return ttls
 }
 
 // autoApproveWrite approves req when a live write window or follow-up grant
@@ -1317,8 +1318,8 @@ func (h *Handler) HandleTelegramAction(callbackID, data, approver string) {
 		))
 
 	case "approve_read_write":
-		rwTTL := h.windowTTLs().ReadWrite()
-		if rwTTL <= 0 || req.Vault == "" {
+		rwTTL := h.windowTTLs(req).ReadWrite()
+		if rwTTL <= 0 {
 			h.answerCallback(callbackID, "Reads + writes windows are not available for this request")
 			return
 		}
@@ -1494,7 +1495,7 @@ func (h *Handler) notifyWriteAutoApproved(req *models.ApprovalRequest, match wri
 }
 
 func (h *Handler) deliverApprovalRequest(w http.ResponseWriter, req *models.ApprovalRequest) bool {
-	ttls := h.windowTTLs()
+	ttls := h.windowTTLs(req)
 	delivered := false
 	sendTelegram := func() bool {
 		msgID, err := h.tgClient.SendApprovalRequest(req, h.config.WebhookBaseURL, ttls)
@@ -1547,7 +1548,7 @@ func (h *Handler) deliverApprovalRequest(w http.ResponseWriter, req *models.Appr
 }
 
 func (h *Handler) refreshApprovalRequest(w http.ResponseWriter, req *models.ApprovalRequest) bool {
-	ttls := h.windowTTLs()
+	ttls := h.windowTTLs(req)
 	refreshed := false
 	if h.tgClient != nil && req.TelegramMsgID != 0 {
 		if err := h.tgClient.UpdateApprovalRequest(req.TelegramMsgID, req, ttls); err != nil {

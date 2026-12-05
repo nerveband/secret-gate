@@ -1262,7 +1262,7 @@ func (h *Handler) sendPending() int {
 		if req.TelegramMsgID != 0 || h.tgClient == nil {
 			continue
 		}
-		id, err := h.tgClient.SendApprovalRequest(req, h.config.WebhookBaseURL, h.windowTTLs())
+		id, err := h.tgClient.SendApprovalRequest(req, h.config.WebhookBaseURL, h.windowTTLs(req))
 		if err != nil {
 			h.log.Error("Failed to send a pending approval to Telegram", logger.F("error", err.Error(), "request_id", req.ID))
 			continue

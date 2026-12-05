@@ -6,12 +6,15 @@ import (
 	"encoding/json"
 	"net/http"
 	"net/http/httptest"
+	"slices"
 	"strings"
 	"testing"
 	"time"
 
 	"github.com/nerveband/secret-gate/internal/autosession"
+	"github.com/nerveband/secret-gate/internal/config"
 	"github.com/nerveband/secret-gate/internal/models"
+	"github.com/nerveband/secret-gate/internal/settings"
 	"github.com/nerveband/secret-gate/internal/writegrant"
 )
 
@@ -287,5 +290,33 @@ func TestApproverAPIReadWriteAndWritesOnly30MinWindowsAndRevoke(t *testing.T) {
 	_, subCreateExpired, _ := wh.submit(writeBody("mac-server", "agent-9", "New Item E", "create", `{"note":"ok"}`), agentAddr)
 	if wh.status(subCreateExpired.Token) != models.StatusPending {
 		t.Fatal("expired reads+writes window still auto-approved writes")
+	}
+}
+
+func TestApprovalOptionsRequireVaultForWriteWindows(t *testing.T) {
+	store, err := settings.Open("", settings.Defaults{TapWindows: true})
+	if err != nil {
+		t.Fatal(err)
+	}
+	h := &Handler{settings: store, config: &config.Config{
+		AutoApproveTTL: 30 * time.Minute,
+		WriteWindowTTL: 30 * time.Minute,
+	}}
+	for _, vault := range []string{"", "Test Vault"} {
+		req, err := models.NewApprovalRequest("Fixture", vault, "test-machine", "192.0.2.1", "test", time.Minute)
+		if err != nil {
+			t.Fatal(err)
+		}
+		want := []string{"approve", "approve_window", "deny"}
+		if vault != "" {
+			want = []string{"approve", "approve_window", "approve_writes", "approve_read_write", "deny"}
+		}
+		var got []string
+		for _, option := range h.toApprovalView(req).Options {
+			got = append(got, option.ID)
+		}
+		if !slices.Equal(got, want) {
+			t.Errorf("vault %q: options = %v, want %v", vault, got, want)
+		}
 	}
 }
