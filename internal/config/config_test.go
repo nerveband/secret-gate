@@ -57,6 +57,20 @@ func TestValidateRejectsBadSettings(t *testing.T) {
 	}
 }
 
+func TestValidateAcceptsServiceAccountWithoutConnect(t *testing.T) {
+	c := &Config{
+		OPServiceAccountToken: "ops_test_token",
+		ApproverToken:         "approver_secret",
+	}
+	if err := c.Validate(); err != nil {
+		t.Fatalf("service-account + approver config should validate, got: %v", err)
+	}
+	empty := &Config{ApproverToken: "approver_secret"}
+	if err := empty.Validate(); err == nil {
+		t.Fatal("config without Connect or Service Account must fail validation")
+	}
+}
+
 func TestTokenMatchesPlainOrDigestAndNeverEmpty(t *testing.T) {
 	sum := sha256.Sum256([]byte("opener-secret"))
 	digest := hex.EncodeToString(sum[:])

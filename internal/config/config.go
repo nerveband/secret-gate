@@ -23,9 +23,13 @@ type Config struct {
 	// 1Password Connect settings
 	OPConnectHost  string
 	OPConnectToken string
-	// OPServiceAccountToken enables file uploads through the 1Password SDK.
-	// Connect has no upload endpoint; without this token attaching is refused.
+	// OPServiceAccountToken enables file uploads through the 1Password SDK, and
+	// can serve as the primary 1Password backend when OP_CONNECT_HOST is unset.
 	OPServiceAccountToken string
+	// VaultScopedApprovals rejects mixed-vault read batches and binds tap read
+	// windows strictly to the originating vault, machine, and requester IP.
+	// Enabled automatically when running in Service Account backend mode.
+	VaultScopedApprovals bool
 
 	// Telegram settings
 	TelegramBotToken string
@@ -108,9 +112,10 @@ const (
 func Load() (*Config, error) {
 	cfg := &Config{
 		Port:                  getEnvDefault("PORT", "8080"),
-		OPConnectHost:         os.Getenv("OP_CONNECT_HOST"),
-		OPConnectToken:        readSecretOrEnv("op_connect_token", "OP_CONNECT_TOKEN"),
-		OPServiceAccountToken: readSecretOrEnv("op_service_account_token", "OP_SERVICE_ACCOUNT_TOKEN"),
+		OPConnectHost:         strings.TrimSpace(os.Getenv("OP_CONNECT_HOST")),
+		OPConnectToken:        strings.TrimSpace(readSecretOrEnv("op_connect_token", "OP_CONNECT_TOKEN")),
+		OPServiceAccountToken: strings.TrimSpace(readSecretOrEnv("op_service_account_token", "OP_SERVICE_ACCOUNT_TOKEN")),
+		VaultScopedApprovals:  parseBool(os.Getenv("VAULT_SCOPED_APPROVALS")),
 		TelegramBotToken:      readSecretOrEnv("telegram_bot_token", "TELEGRAM_BOT_TOKEN"),
 		TelegramNotifications: strings.ToLower(strings.TrimSpace(getEnvDefault("TELEGRAM_NOTIFICATIONS", "on"))),
 		Timezone:              strings.TrimSpace(getEnvDefault("TIMEZONE", tz.Default)),
@@ -161,6 +166,10 @@ func Load() (*Config, error) {
 		cfg.TelegramApproverUserID = approver
 	}
 
+	if cfg.OPConnectHost == "" && cfg.OPServiceAccountToken != "" && os.Getenv("VAULT_SCOPED_APPROVALS") == "" {
+		cfg.VaultScopedApprovals = true
+	}
+
 	return cfg, nil
 }
 
@@ -178,11 +187,21 @@ func (c *Config) ApproverUserID() int64 {
 
 // Validate checks that required configuration is present
 func (c *Config) Validate() error {
-	if c.OPConnectHost == "" {
-		return errors.New("OP_CONNECT_HOST is required")
+	connectHost := strings.TrimSpace(c.OPConnectHost)
+	connectToken := strings.TrimSpace(c.OPConnectToken)
+	saToken := strings.TrimSpace(c.OPServiceAccountToken)
+	hasConnect := connectHost != "" || connectToken != ""
+	hasServiceAccount := saToken != ""
+	if !hasConnect && !hasServiceAccount {
+		return errors.New("OP_CONNECT_HOST (with OP_CONNECT_TOKEN) or OP_SERVICE_ACCOUNT_TOKEN is required")
 	}
-	if c.OPConnectToken == "" {
-		return errors.New("OP_CONNECT_TOKEN is required")
+	if hasConnect {
+		if connectHost == "" {
+			return errors.New("OP_CONNECT_HOST is required")
+		}
+		if connectToken == "" {
+			return errors.New("OP_CONNECT_TOKEN is required")
+		}
 	}
 	hasTelegram := c.TelegramBotToken != "" || c.TelegramChatID != 0
 	hasPushWard := c.PushWardAPIKey != ""

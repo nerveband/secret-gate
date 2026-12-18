@@ -37,7 +37,17 @@ func main() {
 	// Initialize components
 	requestStore := store.New()
 	sessionStore := autosession.NewStore()
-	opClient := opconnect.New(cfg.OPConnectHost, cfg.OPConnectToken)
+	var opClient *opconnect.Client
+	opBackendMode := "connect"
+	if strings.TrimSpace(cfg.OPConnectHost) != "" {
+		opClient = opconnect.New(cfg.OPConnectHost, cfg.OPConnectToken)
+	} else {
+		opBackendMode = "service-account-sdk"
+		opClient = opconnect.NewWithHTTPClient("http://opsdk.local", "sdk", &http.Client{
+			Transport: opsdk.NewTransport(strings.TrimSpace(cfg.OPServiceAccountToken), version.Version),
+			Timeout:   45 * time.Second,
+		})
+	}
 	var tgClient *telegram.Client
 	if strings.TrimSpace(cfg.TelegramBotToken) != "" && cfg.TelegramChatID != 0 {
 		tgClient = telegram.New(cfg.TelegramBotToken, cfg.TelegramChatID)
@@ -158,6 +168,8 @@ func main() {
 
 	log.Info("Starting secret-gate", logger.F(
 		"port", cfg.Port,
+		"op_backend", opBackendMode,
+		"vault_scoped_approvals", cfg.VaultScopedApprovals,
 		"auto_approve_ttl", cfg.AutoApproveTTL.String(),
 		"long_poll_max_wait", cfg.LongPollMaxWait.String(),
 		"write_request_ttl", cfg.WriteRequestTTL.String(),

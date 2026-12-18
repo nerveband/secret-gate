@@ -73,12 +73,21 @@ type Field struct {
 
 // New creates a new 1Password Connect client
 func New(baseURL, token string) *Client {
+	return NewWithHTTPClient(baseURL, token, &http.Client{
+		Timeout: 30 * time.Second,
+	})
+}
+
+// NewWithHTTPClient creates a Client backed by a custom http.Client (for
+// example, an in-process 1Password Service Account SDK transport).
+func NewWithHTTPClient(baseURL, token string, httpClient *http.Client) *Client {
+	if httpClient == nil {
+		httpClient = &http.Client{Timeout: 30 * time.Second}
+	}
 	return &Client{
-		baseURL: baseURL,
-		token:   token,
-		httpClient: &http.Client{
-			Timeout: 30 * time.Second,
-		},
+		baseURL:    baseURL,
+		token:      token,
+		httpClient: httpClient,
 	}
 }
 
@@ -195,16 +204,19 @@ func (c *Client) findByTitle(vaultID, itemTitle string) ([]Item, error) {
 
 // GetItemByTitle fetches an item by vault ID and item title
 func (c *Client) GetItemByTitle(vaultID, itemTitle string) (*Item, error) {
+	if itemTitle == "" {
+		return nil, fmt.Errorf("item title is required")
+	}
 	items, err := c.findByTitle(vaultID, itemTitle)
 	if err != nil {
 		return nil, err
 	}
-	if len(items) == 0 {
-		return nil, fmt.Errorf("item not found: %s", itemTitle)
+	for _, it := range items {
+		if it.Title == itemTitle {
+			return c.GetItem(vaultID, it.ID)
+		}
 	}
-
-	// Get the full item with all fields
-	return c.GetItem(vaultID, items[0].ID)
+	return nil, fmt.Errorf("item not found: %s", itemTitle)
 }
 
 // GetItem fetches a full item by vault ID and item ID

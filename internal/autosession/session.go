@@ -8,12 +8,17 @@ import (
 	"time"
 )
 
-// Session is a temporary, global in-memory read approval window.
+// Session is a temporary in-memory read approval window. When Vault is empty,
+// the window is global (single-owner legacy mode). When Vault is non-empty,
+// the window only matches requests for that exact vault, machine, and IP.
 type Session struct {
-	ID        string
-	Approver  string
-	CreatedAt time.Time
-	ExpiresAt time.Time
+	ID          string
+	Approver    string
+	Vault       string
+	Machine     string
+	RequesterIP string
+	CreatedAt   time.Time
+	ExpiresAt   time.Time
 }
 
 // Store keeps temporary approval sessions in memory.
@@ -57,15 +62,24 @@ func (s *Store) CreateWithID(id, approver string, ttl time.Duration) *Session {
 
 // CreateWithExpiry adds a read approval window expiring at an exact timestamp.
 func (s *Store) CreateWithExpiry(id, approver string, expiresAt time.Time) *Session {
+	return s.CreateScoped(id, approver, "", "", "", expiresAt)
+}
+
+// CreateScoped adds a read approval window bound to a specific vault, machine,
+// and requester IP when vault is non-empty.
+func (s *Store) CreateScoped(id, approver, vault, machine, requesterIP string, expiresAt time.Time) *Session {
 	if id == "" {
 		id = randomID()
 	}
 	now := s.currentTime()
 	session := &Session{
-		ID:        id,
-		Approver:  approver,
-		CreatedAt: now,
-		ExpiresAt: expiresAt,
+		ID:          id,
+		Approver:    approver,
+		Vault:       vault,
+		Machine:     machine,
+		RequesterIP: requesterIP,
+		CreatedAt:   now,
+		ExpiresAt:   expiresAt,
 	}
 
 	s.mu.Lock()
@@ -92,6 +106,14 @@ func (s *Store) Revoke(id string) (*Session, bool) {
 
 // Match returns any live global approval window.
 func (s *Store) Match() (*Session, bool) {
+	return s.MatchScope("", "", "")
+}
+
+// MatchScope returns a live approval window covering the given vault, machine,
+// and requester IP. Global sessions (Vault == "") match any request; scoped
+// sessions match only when Vault, Machine (if set), and RequesterIP (if set)
+// match exactly.
+func (s *Store) MatchScope(vault, machine, requesterIP string) (*Session, bool) {
 	now := s.currentTime()
 
 	s.mu.Lock()
@@ -100,6 +122,17 @@ func (s *Store) Match() (*Session, bool) {
 		if !now.Before(session.ExpiresAt) {
 			delete(s.sessions, id)
 			continue
+		}
+		if session.Vault != "" {
+			if vault == "" || session.Vault != vault {
+				continue
+			}
+			if session.Machine != "" && session.Machine != machine {
+				continue
+			}
+			if session.RequesterIP != "" && session.RequesterIP != requesterIP {
+				continue
+			}
 		}
 		return session, true
 	}

@@ -262,6 +262,10 @@ func (h *Handler) HandleRequest(w http.ResponseWriter, r *http.Request) {
 	var windowItems []ownerwindow.Item
 	if len(mutations) == 0 {
 		for i := range secrets {
+			if strings.TrimSpace(secrets[i].SecretName) == "" {
+				h.writeError(w, http.StatusBadRequest, "missing_fields", "every requested secret must have a non-empty secret_name")
+				return
+			}
 			meta, err := h.opClient.GetItemFields(secrets[i].Vault, secrets[i].SecretName)
 			if err != nil {
 				h.writeError(w, http.StatusForbidden, "secret_unavailable", "Secret Gate cannot verify read access to the requested item.")
@@ -283,6 +287,15 @@ func (h *Handler) HandleRequest(w http.ResponseWriter, r *http.Request) {
 				Vault: meta.Vault, Title: meta.Title, Category: meta.Category, Tags: meta.Tags,
 				Fields: secrets[i].Fields, FieldLabels: fieldLabels(meta), Attachments: len(attachments) > 0,
 			})
+		}
+		if h.config.VaultScopedApprovals && len(secrets) > 1 {
+			firstVault := secrets[0].Vault
+			for i := 1; i < len(secrets); i++ {
+				if secrets[i].Vault != firstVault {
+					h.writeError(w, http.StatusBadRequest, "mixed_vaults", "Requests cannot mix items from different vaults; submit one request per vault.")
+					return
+				}
+			}
 		}
 		payload.Context.Purpose = strings.TrimSpace(payload.Context.Purpose)
 		payload.Context.Amount = strings.TrimSpace(payload.Context.Amount)
@@ -391,7 +404,7 @@ func (h *Handler) HandleRequest(w http.ResponseWriter, r *http.Request) {
 		if h.tryOwnerWindow(w, req, windowItems) {
 			return
 		}
-		if session, ok := h.sessions.Match(); ok && h.tapWindowsEnabled() && h.legacyCovers(req, windowItems) {
+		if session, ok := h.sessions.MatchScope(req.Vault, req.RequesterMachine, req.RequesterIP); ok && h.tapWindowsEnabled() && h.legacyCovers(req, windowItems) {
 			req.Approve()
 			req.Approver = session.Approver
 			req.WriteWindowID = session.ID
@@ -1251,7 +1264,16 @@ func (h *Handler) HandleTelegramAction(callbackID, data, approver string) {
 			h.answerCallback(callbackID, "Read windows do not cover writes")
 			return
 		}
-		session := h.sessions.Create(approver, h.config.AutoApproveTTL)
+		var session *autosession.Session
+		if h.config.VaultScopedApprovals {
+			now := time.Now()
+			if h.now != nil {
+				now = h.now()
+			}
+			session = h.sessions.CreateScoped("", approver, req.Vault, req.RequesterMachine, req.RequesterIP, now.Add(h.config.AutoApproveTTL))
+		} else {
+			session = h.sessions.Create(approver, h.config.AutoApproveTTL)
+		}
 		req.Approve()
 		req.Approver = approver
 		req.WriteWindowID = session.ID
@@ -1324,7 +1346,11 @@ func (h *Handler) HandleTelegramAction(callbackID, data, approver string) {
 			return
 		}
 		window := h.grants.OpenWindow(approver, req.ID, writegrant.ScopeOf(req), rwTTL)
-		h.sessions.CreateWithExpiry(window.ID, approver, window.ExpiresAt)
+		if h.config.VaultScopedApprovals {
+			h.sessions.CreateScoped(window.ID, approver, req.Vault, req.RequesterMachine, req.RequesterIP, window.ExpiresAt)
+		} else {
+			h.sessions.CreateWithExpiry(window.ID, approver, window.ExpiresAt)
+		}
 		req.Approve()
 		req.Approver = approver
 		req.WriteWindowID = window.ID
