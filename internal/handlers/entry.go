@@ -61,10 +61,12 @@ type entryItem struct {
 }
 
 type entryPage struct {
-	Requester, Reason, Vault, Error, Expires string
-	Items                                    []entryItem
-	Done                                     bool
+	Requester, Reason, Vault, Error, Warning, Expires string
+	Items                                             []entryItem
+	Done, Queued                                      bool
 }
+
+const degradedEntryGrace = 30 * time.Minute
 
 var entryTemplate = template.Must(template.New("entry").Parse(`<!doctype html>
 <html lang="en"><head><meta charset="utf-8">
@@ -74,21 +76,25 @@ var entryTemplate = template.Must(template.New("entry").Parse(`<!doctype html>
 <style>
 body{font:16px -apple-system,system-ui,sans-serif;margin:0;padding:24px;max-width:520px;margin:auto;color:#111}
 h1{font-size:20px} .meta{color:#555;font-size:14px} .err{background:#fde8e8;color:#8a1111;padding:10px;border-radius:8px}
+.warn{background:#fff4d6;color:#734a00;border:1px solid #f0c36d;padding:10px;border-radius:8px}
 fieldset{border:1px solid #ddd;border-radius:10px;margin:16px 0;padding:12px}
 label{display:block;margin:10px 0 4px;font-weight:600} input{font:inherit;width:100%;box-sizing:border-box;padding:10px;border:1px solid #bbb;border-radius:8px}
 button{font:inherit;margin-top:16px;padding:12px 18px;border:0;border-radius:10px;background:#1a7f37;color:#fff;width:100%}
 </style></head><body>
-{{if .Done}}<h1>Saved</h1><p>The values were handed to Secret Gate, which writes them to 1Password now. You can close this page.</p>
+{{if .Done}}<h1>{{if .Queued}}Saved, waiting for recovery{{else}}Saved{{end}}</h1>
+{{if .Warning}}<p class="warn">{{.Warning}}</p>{{end}}
+<p>{{if .Queued}}Your values are kept in memory on Secret Gate with an extended expiry. Once 1Password recovers, the agent can complete the write without asking you to retype them. You can close this page.{{else}}The values were handed to Secret Gate, which writes them to 1Password now. You can close this page.{{end}}</p>
 {{else}}<h1>Enter values for Secret Gate</h1>
 <p class="meta">Requested by {{.Requester}} for the "{{.Vault}}" vault. Expires {{.Expires}}.</p>
 <p><b>{{.Reason}}</b></p>
+{{if .Warning}}<p class="warn">{{.Warning}}</p>{{end}}
 {{if .Error}}<p class="err">{{.Error}}</p>{{end}}
 <form method="post" autocomplete="off">
 {{range .Items}}<fieldset><legend>{{.Operation}} {{.Title}} ({{.Category}})</legend>
 {{range .Inputs}}<label for="{{.Name}}">{{.Label}}</label>
 <input id="{{.Name}}" name="{{.Name}}" type="{{.Type}}" inputmode="{{.Mode}}" placeholder="{{.Placeholder}}" autocomplete="off" autocapitalize="off" spellcheck="false" required>
 {{end}}</fieldset>{{end}}
-<button type="submit">Save to 1Password</button>
+<button type="submit">{{if .Warning}}Save and wait for recovery{{else}}Save to 1Password{{end}}</button>
 </form>
 <p class="meta">Submitting approves this write. To refuse it, tap Deny in Telegram.</p>
 {{end}}</body></html>`))
@@ -152,13 +158,29 @@ func (h *Handler) renderEntry(w http.ResponseWriter, status int, page entryPage)
 	_ = entryTemplate.Execute(w, page)
 }
 
+func (h *Handler) entryWarning() string {
+	if h.health == nil {
+		return ""
+	}
+	status := h.health.Status()
+	if !status.Degraded {
+		return ""
+	}
+	return status.Message + ". You can still submit now; Secret Gate will keep your submission in memory and extend its expiry until recovery."
+}
+
 // HandleEntry serves GET/POST /entry/{token}: the approver types the owner
 // fields of a pending write on their own device, which approves the write.
 // Values are never logged, echoed back, or sent to Telegram.
 func (h *Handler) HandleEntry(w http.ResponseWriter, r *http.Request) {
 	token := strings.TrimPrefix(r.URL.Path, "/entry/")
+	warning := h.entryWarning()
 	notFound := func() {
-		h.renderEntry(w, http.StatusNotFound, entryPage{Error: "This link has expired or was already used.", Done: false})
+		msg := "This link has expired or was already used."
+		if warning != "" {
+			msg = "This link has expired or was already used while Secret Gate was degraded. Keep your values locally and ask the agent to resubmit after recovery."
+		}
+		h.renderEntry(w, http.StatusNotFound, entryPage{Error: msg, Warning: warning, Done: false})
 	}
 	switch r.Method {
 	case http.MethodGet:
@@ -167,38 +189,76 @@ func (h *Handler) HandleEntry(w http.ResponseWriter, r *http.Request) {
 			notFound()
 			return
 		}
-		h.renderEntry(w, http.StatusOK, entryPageFor(req, ""))
+		page := entryPageFor(req, "")
+		page.Warning = warning
+		h.renderEntry(w, http.StatusOK, page)
 	case http.MethodPost:
 		h.requestMu.Lock()
-		defer h.requestMu.Unlock()
 		req := h.pendingByEntryToken(token)
 		if req == nil || !req.AwaitingOwner() {
+			h.requestMu.Unlock()
 			notFound()
 			return
 		}
 		r.Body = http.MaxBytesReader(w, r.Body, maxEntryBody)
 		if err := r.ParseForm(); err != nil {
-			h.renderEntry(w, http.StatusBadRequest, entryPageFor(req, "The form could not be read. Try again."))
+			page := entryPageFor(req, "The form could not be read. Try again.")
+			page.Warning = warning
+			h.requestMu.Unlock()
+			h.renderEntry(w, http.StatusBadRequest, page)
 			return
 		}
 		mutations, message := fillOwnerFields(req.Mutations, r.PostForm)
 		if message != "" {
-			h.renderEntry(w, http.StatusUnprocessableEntity, entryPageFor(req, message))
+			page := entryPageFor(req, message)
+			page.Warning = warning
+			h.requestMu.Unlock()
+			h.renderEntry(w, http.StatusUnprocessableEntity, page)
 			return
 		}
+		degraded := warning != ""
 		req.Mutations = mutations
 		req.Approve()
 		req.Approver = EntryApprover
-		h.updateRequest(req)
-		if h.tgClient != nil && req.TelegramMsgID != 0 {
-			if err := h.tgClient.UpdateMessageApproved(req.TelegramMsgID, req, EntryApprover); err != nil {
-				h.log.Error("Failed to update Telegram after owner entry", logger.F("error", err.Error(), "request_id", req.ID))
+		// If submitted during a degraded window, extend expiry so the values are
+		// not lost before 1Password Connect recovers.
+		if degraded {
+			minExpiry := h.clock().Add(degradedEntryGrace)
+			if req.ExpiresAt.Before(minExpiry) {
+				req.ExpiresAt = minExpiry
 			}
 		}
-		h.resolvePushWard(req)
-		h.emitApprovalEvent("approval.approved", req)
-		h.log.Info("Write approved on the owner entry page", logger.F("request_id", req.ID, "items", len(req.Mutations), "vault", req.Vault))
-		h.renderEntry(w, http.StatusOK, entryPage{Done: true, Expires: tz.Clock(time.Now())})
+		h.updateRequest(req)
+		reqCopy := *req
+		h.requestMu.Unlock()
+
+		// Update external notification channels asynchronously so a stalled
+		// Telegram or PushWard call never blocks the owner's form submit.
+		if h.tgClient != nil && reqCopy.TelegramMsgID != 0 {
+			go func() {
+				if err := h.tgClient.UpdateMessageApproved(reqCopy.TelegramMsgID, &reqCopy, EntryApprover); err != nil {
+					h.log.Error("Failed to update Telegram after owner entry", logger.F("error", err.Error(), "request_id", reqCopy.ID))
+				}
+			}()
+		}
+		go h.resolvePushWard(&reqCopy)
+		h.emitApprovalEvent("approval.approved", &reqCopy)
+		h.log.Info("Write approved on the owner entry page", logger.F(
+			"request_id", reqCopy.ID,
+			"items", len(reqCopy.Mutations),
+			"vault", reqCopy.Vault,
+			"degraded", degraded,
+		))
+		status := http.StatusOK
+		if degraded {
+			status = http.StatusAccepted
+		}
+		h.renderEntry(w, status, entryPage{
+			Done:    true,
+			Queued:  degraded,
+			Warning: warning,
+			Expires: tz.Clock(reqCopy.ExpiresAt),
+		})
 	default:
 		w.Header().Set("Allow", "GET, POST")
 		http.Error(w, "method not allowed", http.StatusMethodNotAllowed)

@@ -2,17 +2,20 @@ package telegram
 
 import (
 	"bytes"
+	"context"
 	"encoding/json"
 	"errors"
 	"fmt"
 	"html"
 	"io"
+	"net"
 	"net/http"
 	"net/url"
 	"strings"
 	"time"
 	"unicode"
 
+	"github.com/nerveband/secret-gate/internal/health"
 	"github.com/nerveband/secret-gate/internal/logger"
 	"github.com/nerveband/secret-gate/internal/models"
 	"github.com/nerveband/secret-gate/internal/tz"
@@ -37,6 +40,9 @@ type Client struct {
 	silent func() bool
 	// pollClient has the longer timeout long polling needs.
 	pollClient *http.Client
+	// healthHook receives nil on successful Bot API calls and the sanitized
+	// transport error on failures.
+	healthHook func(error)
 }
 
 // Message represents a Telegram message, sent or received.
@@ -126,17 +132,55 @@ type Update struct {
 	Message       *Message       `json:"message,omitempty"`
 }
 
-// New creates a new Telegram client
+// New creates a new Telegram client with crisp dial/TLS timeouts and backoff support.
 func New(token string, chatID int64) *Client {
-	return &Client{
-		token:   token,
-		chatID:  chatID,
-		baseURL: "https://api.telegram.org/bot" + token,
-		httpClient: &http.Client{
-			Timeout: 30 * time.Second,
-		},
-		pollClient: &http.Client{Timeout: 35 * time.Second},
+	pollTransport := &http.Transport{
+		Proxy: http.ProxyFromEnvironment,
+		DialContext: (&net.Dialer{
+			Timeout:   5 * time.Second,
+			KeepAlive: 30 * time.Second,
+		}).DialContext,
+		TLSHandshakeTimeout:   5 * time.Second,
+		ResponseHeaderTimeout: 35 * time.Second,
+		IdleConnTimeout:       45 * time.Second,
 	}
+	return &Client{
+		token:      token,
+		chatID:     chatID,
+		baseURL:    "https://api.telegram.org/bot" + token,
+		httpClient: health.NewHTTPClient(15 * time.Second),
+		pollClient: &http.Client{Transport: pollTransport, Timeout: 35 * time.Second},
+	}
+}
+
+// SetHealthHook registers a callback invoked with nil when Telegram responds
+// and with a sanitized error when a transport or 5xx error occurs.
+func (c *Client) SetHealthHook(fn func(error)) {
+	c.healthHook = fn
+}
+
+func (c *Client) recordHealth(err error) {
+	if c.healthHook != nil {
+		c.healthHook(err)
+	}
+}
+
+// HealthCheck verifies Telegram Bot API reachability via getMe using ctx.
+func (c *Client) HealthCheck(ctx context.Context) error {
+	req, err := http.NewRequestWithContext(ctx, http.MethodGet, c.baseURL+"/getMe", nil)
+	if err != nil {
+		return fmt.Errorf("creating health request: %w", err)
+	}
+	resp, err := c.httpClient.Do(req)
+	if err != nil {
+		c.httpClient.CloseIdleConnections()
+		return fmt.Errorf("checking Telegram Bot API: %w", transportError(err))
+	}
+	defer resp.Body.Close()
+	if resp.StatusCode != http.StatusOK {
+		return fmt.Errorf("telegram health status %d", resp.StatusCode)
+	}
+	return nil
 }
 
 // SendApprovalRequest sends an approval request message with approve/deny buttons.
@@ -782,42 +826,62 @@ func (c *Client) DeleteWebhook() error {
 func (c *Client) PollUpdates(onCallback CallbackHandler, onMessage MessageHandler) {
 	log := logger.New()
 
-	// Delete any active webhook before starting long polling (retry until success)
+	// Delete any active webhook before starting long polling (retry with backoff)
+	backoff := time.Second
+	const maxBackoff = 30 * time.Second
 	for {
 		if err := c.DeleteWebhook(); err != nil {
-			log.Error("Failed to delete webhook, retrying in 5s", logger.F("error", err.Error()))
-			time.Sleep(5 * time.Second)
+			c.httpClient.CloseIdleConnections()
+			c.recordHealth(err)
+			log.Error("Failed to delete webhook, retrying", logger.F("error", err.Error(), "backoff", backoff.String()))
+			time.Sleep(backoff)
+			backoff = min(backoff*2, maxBackoff)
 			continue
 		}
+		c.recordHealth(nil)
 		log.Info("Cleared Telegram webhook, starting long polling")
 		break
 	}
+	backoff = time.Second
 	for {
 		dropped, err := c.DrainPending()
 		if err != nil {
-			log.Error("Failed to drop queued Telegram updates, retrying in 5s", logger.F("error", err.Error()))
-			time.Sleep(5 * time.Second)
+			c.poller().CloseIdleConnections()
+			c.recordHealth(err)
+			log.Error("Failed to drop queued Telegram updates, retrying", logger.F("error", err.Error(), "backoff", backoff.String()))
+			time.Sleep(backoff)
+			backoff = min(backoff*2, maxBackoff)
 			continue
 		}
+		c.recordHealth(nil)
 		if dropped > 0 {
 			log.Info("Dropped Telegram updates queued while the server was down", logger.F("count", dropped))
 		}
 		break
 	}
 
+	backoff = time.Second
 	for {
 		updates, err := c.GetUpdates(30)
 		if err != nil {
 			// If webhook was re-enabled externally, delete it again
 			if strings.Contains(err.Error(), "webhook is active") {
 				log.Info("Webhook detected, deleting before retry")
-				c.DeleteWebhook()
-			} else {
-				log.Error("Error polling Telegram updates", logger.F("error", err.Error()))
+				_ = c.DeleteWebhook()
+				time.Sleep(time.Second)
+				continue
 			}
-			time.Sleep(5 * time.Second)
+			// Drop idle connections so hung sockets are never reused after a network stall.
+			c.poller().CloseIdleConnections()
+			c.httpClient.CloseIdleConnections()
+			c.recordHealth(err)
+			log.Error("Error polling Telegram updates", logger.F("error", err.Error(), "retry_in", backoff.String()))
+			time.Sleep(backoff)
+			backoff = min(backoff*2, maxBackoff)
 			continue
 		}
+		backoff = time.Second
+		c.recordHealth(nil)
 		for _, update := range updates {
 			switch {
 			case update.CallbackQuery != nil && onCallback != nil:

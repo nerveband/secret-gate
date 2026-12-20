@@ -84,6 +84,15 @@ type Config struct {
 	// AuditLogPath appends owner window and settings events as JSON lines.
 	AuditLogPath string
 
+	// Upstream resilience and health monitoring settings.
+	UpstreamTimeout          time.Duration // timeout per upstream Connect/Telegram call
+	HealthProbeInterval      time.Duration // how often active probes run
+	HealthProbeTimeout       time.Duration // timeout per active probe
+	HealthFailureThreshold   int           // consecutive failures before degraded
+	DegradedAlertCooldown    time.Duration // minimum interval between repeat degraded alerts
+	DegradedAlertWebhookURL  string        // optional webhook URL for degraded/recovery alerts
+	DegradedFastFailCooldown time.Duration // fail fast window before retrying upstream
+
 	// Long-polling settings
 	LongPollMaxWait time.Duration
 
@@ -142,6 +151,14 @@ func Load() (*Config, error) {
 
 		SettingsPath: os.Getenv("SETTINGS_PATH"),
 		AuditLogPath: os.Getenv("AUDIT_LOG_PATH"),
+
+		UpstreamTimeout:          getDurationDefault("UPSTREAM_TIMEOUT", 15*time.Second),
+		HealthProbeInterval:      getDurationDefault("HEALTH_PROBE_INTERVAL", 30*time.Second),
+		HealthProbeTimeout:       getDurationDefault("HEALTH_PROBE_TIMEOUT", 3*time.Second),
+		HealthFailureThreshold:   getIntDefault("HEALTH_FAILURE_THRESHOLD", 2),
+		DegradedAlertCooldown:    getDurationDefault("DEGRADED_ALERT_COOLDOWN", 15*time.Minute),
+		DegradedAlertWebhookURL:  strings.TrimSpace(os.Getenv("DEGRADED_ALERT_WEBHOOK_URL")),
+		DegradedFastFailCooldown: getDurationDefault("DEGRADED_FAST_FAIL_COOLDOWN", 10*time.Second),
 	}
 
 	// Parse Telegram chat ID

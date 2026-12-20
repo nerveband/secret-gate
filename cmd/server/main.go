@@ -1,6 +1,7 @@
 package main
 
 import (
+	"context"
 	"errors"
 	"net/http"
 	"strings"
@@ -10,6 +11,7 @@ import (
 	"github.com/nerveband/secret-gate/internal/autosession"
 	"github.com/nerveband/secret-gate/internal/config"
 	"github.com/nerveband/secret-gate/internal/handlers"
+	"github.com/nerveband/secret-gate/internal/health"
 	"github.com/nerveband/secret-gate/internal/logger"
 	"github.com/nerveband/secret-gate/internal/opconnect"
 	"github.com/nerveband/secret-gate/internal/opsdk"
@@ -37,7 +39,7 @@ func main() {
 	// Initialize components
 	requestStore := store.New()
 	sessionStore := autosession.NewStore()
-	opClient := opconnect.New(cfg.OPConnectHost, cfg.OPConnectToken)
+	opClient := opconnect.NewWithTimeout(cfg.OPConnectHost, cfg.OPConnectToken, cfg.UpstreamTimeout)
 	var tgClient *telegram.Client
 	if strings.TrimSpace(cfg.TelegramBotToken) != "" && cfg.TelegramChatID != 0 {
 		tgClient = telegram.New(cfg.TelegramBotToken, cfg.TelegramChatID)
@@ -102,6 +104,43 @@ func main() {
 	if err := tz.Set(values.Timezone); err != nil {
 		log.Error("Unknown time zone; times are shown in UTC", logger.F("error", err.Error(), "timezone", values.Timezone))
 	}
+
+	// Track upstream reachability for /health, fast-fail errors, and alerts.
+	healthMon := health.NewMonitor(health.Options{
+		ProbeInterval:    cfg.HealthProbeInterval,
+		ProbeTimeout:     cfg.HealthProbeTimeout,
+		FailureThreshold: cfg.HealthFailureThreshold,
+		AlertCooldown:    cfg.DegradedAlertCooldown,
+		FastFailCooldown: cfg.DegradedFastFailCooldown,
+	})
+	healthMon.Register(health.ComponentConnect, "1Password Connect", func(ctx context.Context) error {
+		return opClient.HealthCheckContext(ctx)
+	})
+	opClient.SetHealthHook(func(err error) {
+		if err == nil {
+			healthMon.RecordSuccess(health.ComponentConnect)
+			return
+		}
+		healthMon.RecordFailure(health.ComponentConnect, err)
+	})
+	if tgClient != nil {
+		healthMon.Register(health.ComponentTelegram, "Telegram", func(ctx context.Context) error {
+			return tgClient.HealthCheck(ctx)
+		})
+		tgClient.SetHealthHook(func(err error) {
+			if err == nil {
+				healthMon.RecordSuccess(health.ComponentTelegram)
+				return
+			}
+			healthMon.RecordFailure(health.ComponentTelegram, err)
+		})
+	}
+	healthMon.SetCallbacks(
+		func(st health.Status) { h.HandleHealthAlert("degraded", st) },
+		func(st health.Status) { h.HandleHealthAlert("recovered", st) },
+	)
+	h.SetHealthMonitor(healthMon)
+	go healthMon.Start(context.Background())
 
 	// Set up routes
 	mux := http.NewServeMux()

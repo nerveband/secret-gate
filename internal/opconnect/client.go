@@ -2,6 +2,7 @@ package opconnect
 
 import (
 	"bytes"
+	"context"
 	"crypto/x509"
 	"encoding/json"
 	"encoding/pem"
@@ -15,6 +16,7 @@ import (
 
 	"golang.org/x/crypto/ssh"
 
+	"github.com/nerveband/secret-gate/internal/health"
 	"github.com/nerveband/secret-gate/internal/models"
 )
 
@@ -23,6 +25,7 @@ type Client struct {
 	baseURL    string
 	token      string
 	httpClient *http.Client
+	healthHook func(error)
 }
 
 // Item represents a 1Password item. Files and Tags are kept so an update
@@ -71,15 +74,47 @@ type Field struct {
 	Reference string   `json:"reference,omitempty"`
 }
 
-// New creates a new 1Password Connect client
+// New creates a new 1Password Connect client with crisp upstream timeouts.
 func New(baseURL, token string) *Client {
+	return NewWithTimeout(baseURL, token, 15*time.Second)
+}
+
+// NewWithTimeout creates a 1Password Connect client with the given request timeout.
+func NewWithTimeout(baseURL, token string, timeout time.Duration) *Client {
 	return &Client{
-		baseURL: baseURL,
-		token:   token,
-		httpClient: &http.Client{
-			Timeout: 30 * time.Second,
-		},
+		baseURL:    baseURL,
+		token:      token,
+		httpClient: health.NewHTTPClient(timeout),
 	}
+}
+
+// SetHealthHook registers a callback invoked after every upstream HTTP call
+// with nil on reachability or the error on transport/5xx failures.
+func (c *Client) SetHealthHook(fn func(error)) {
+	c.healthHook = fn
+}
+
+func (c *Client) do(req *http.Request) (*http.Response, error) {
+	resp, err := c.httpClient.Do(req)
+	if err != nil {
+		// Drop pooled sockets after a transport error so the next call does not
+		// inherit a hung TCP connection after a VM or network stall.
+		c.httpClient.CloseIdleConnections()
+		if c.healthHook != nil {
+			c.healthHook(err)
+		}
+		return nil, err
+	}
+	if resp.StatusCode == http.StatusBadGateway || resp.StatusCode == http.StatusServiceUnavailable || resp.StatusCode == http.StatusGatewayTimeout {
+		if c.healthHook != nil {
+			c.healthHook(fmt.Errorf("unexpected status %d", resp.StatusCode))
+		}
+		return resp, nil
+	}
+	if c.healthHook != nil {
+		c.healthHook(nil)
+	}
+	return resp, nil
 }
 
 // GetVaults returns all accessible vaults
@@ -92,7 +127,7 @@ func (c *Client) GetVaults() ([]Vault, error) {
 	req.Header.Set("Authorization", "Bearer "+c.token)
 	req.Header.Set("Content-Type", "application/json")
 
-	resp, err := c.httpClient.Do(req)
+	resp, err := c.do(req)
 	if err != nil {
 		return nil, fmt.Errorf("executing request: %w", err)
 	}
@@ -175,7 +210,7 @@ func (c *Client) findByTitle(vaultID, itemTitle string) ([]Item, error) {
 	req.Header.Set("Authorization", "Bearer "+c.token)
 	req.Header.Set("Content-Type", "application/json")
 
-	resp, err := c.httpClient.Do(req)
+	resp, err := c.do(req)
 	if err != nil {
 		return nil, fmt.Errorf("executing request: %w", err)
 	}
@@ -219,7 +254,7 @@ func (c *Client) GetItem(vaultID, itemID string) (*Item, error) {
 	req.Header.Set("Authorization", "Bearer "+c.token)
 	req.Header.Set("Content-Type", "application/json")
 
-	resp, err := c.httpClient.Do(req)
+	resp, err := c.do(req)
 	if err != nil {
 		return nil, fmt.Errorf("executing request: %w", err)
 	}
@@ -269,13 +304,19 @@ func (c *Client) GetSecret(vaultName, itemTitle string) (map[string]string, erro
 
 // HealthCheck verifies connectivity to 1Password Connect
 func (c *Client) HealthCheck() error {
-	req, err := http.NewRequest("GET", c.baseURL+"/health", nil)
+	return c.HealthCheckContext(context.Background())
+}
+
+// HealthCheckContext verifies connectivity to 1Password Connect using ctx.
+func (c *Client) HealthCheckContext(ctx context.Context) error {
+	req, err := http.NewRequestWithContext(ctx, "GET", c.baseURL+"/health", nil)
 	if err != nil {
 		return fmt.Errorf("creating request: %w", err)
 	}
 
 	resp, err := c.httpClient.Do(req)
 	if err != nil {
+		c.httpClient.CloseIdleConnections()
 		return fmt.Errorf("executing request: %w", err)
 	}
 	defer resp.Body.Close()
@@ -585,7 +626,7 @@ func (c *Client) ReadFile(vaultName, itemTitle, selector string, limit int64) (F
 		return file, nil, fmt.Errorf("creating request: %w", err)
 	}
 	req.Header.Set("Authorization", "Bearer "+c.token)
-	resp, err := c.httpClient.Do(req)
+	resp, err := c.do(req)
 	if err != nil {
 		return file, nil, fmt.Errorf("executing request: %w", err)
 	}
@@ -671,7 +712,7 @@ func (c *Client) ListItemsInVault(vaultID string) ([]Item, error) {
 	req.Header.Set("Authorization", "Bearer "+c.token)
 	req.Header.Set("Content-Type", "application/json")
 
-	resp, err := c.httpClient.Do(req)
+	resp, err := c.do(req)
 	if err != nil {
 		return nil, fmt.Errorf("executing request: %w", err)
 	}

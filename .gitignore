@@ -15,3 +15,6 @@ op-data/
 # Local scratch files
 *.pem
 *.key
+
+# Incident logs containing host/item metadata (never commit to public repo)
+/reports/incident-2026-12-20/

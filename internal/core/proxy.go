@@ -52,7 +52,7 @@ func NewHTTPProxyClient(serverURL string, dc FullDaemonClient, cacheTTLSec int, 
 		cacheTTLSec:  cacheTTLSec,
 		ledger:       ledger,
 		ledgerErr:    ledgerErr,
-		httpClient:   &http.Client{Timeout: 30 * time.Second},
+		httpClient:   &http.Client{Timeout: 20 * time.Second},
 		waitClient:   &http.Client{Timeout: 0},
 		pollInterval: defaultPollInterval,
 		pollTimeout:  defaultPollTimeout,
@@ -220,6 +220,8 @@ func httpError(status int, body []byte) error {
 		// usage-class errors rather than network failures.
 		case string(ErrValidation), "attachment_unavailable", "attachment_too_large", "attachments_unavailable":
 			code = ErrValidation
+		case "upstream_degraded":
+			return E(ErrNetwork, errResp.Message, "Secret Gate is degraded; wait for /health to return 200 or check host/container network")
 		case string(ErrVaultWriteUnavailable):
 			code = ErrVaultWriteUnavailable
 		case string(ErrWriteCapabilityUnknown):

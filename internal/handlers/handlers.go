@@ -19,6 +19,7 @@ import (
 	"github.com/nerveband/secret-gate/internal/autosession"
 	"github.com/nerveband/secret-gate/internal/config"
 	"github.com/nerveband/secret-gate/internal/core"
+	"github.com/nerveband/secret-gate/internal/health"
 	"github.com/nerveband/secret-gate/internal/logger"
 	"github.com/nerveband/secret-gate/internal/models"
 	"github.com/nerveband/secret-gate/internal/opconnect"
@@ -92,6 +93,7 @@ type Handler struct {
 	settings *settings.Store
 	audit    *audit.Log
 	ctl      ControlTelegram // nil without Telegram
+	health   *health.Monitor // nil disables active health checks
 	now      func() time.Time
 
 	ownerMu    sync.Mutex
@@ -261,10 +263,13 @@ func (h *Handler) HandleRequest(w http.ResponseWriter, r *http.Request) {
 	sensitiveRead := false
 	var windowItems []ownerwindow.Item
 	if len(mutations) == 0 {
+		if h.fastFailIfConnectDegraded(w) {
+			return
+		}
 		for i := range secrets {
 			meta, err := h.opClient.GetItemFields(secrets[i].Vault, secrets[i].SecretName)
 			if err != nil {
-				h.writeError(w, http.StatusForbidden, "secret_unavailable", "Secret Gate cannot verify read access to the requested item.")
+				h.writeUpstreamOrError(w, err, http.StatusForbidden, "secret_unavailable", "Secret Gate cannot verify read access to the requested item.")
 				return
 			}
 			secrets[i].Vault = meta.Vault
@@ -328,6 +333,9 @@ func (h *Handler) HandleRequest(w http.ResponseWriter, r *http.Request) {
 	req.Sensitive = sensitiveRead
 
 	if req.IsWrite() {
+		if h.fastFailIfConnectDegraded(w) {
+			return
+		}
 		req.Action = "write"
 		if len(req.Mutations) == 1 {
 			req.Action = req.Mutations[0].Operation
@@ -873,6 +881,9 @@ func (h *Handler) HandleSecret(w http.ResponseWriter, r *http.Request) {
 	}
 
 	// Batch mode: multiple secrets requested or field filtering specified
+	if h.fastFailIfConnectDegraded(w) {
+		return
+	}
 	if len(req.Secrets) > 1 || (len(req.Secrets) == 1 && len(req.Secrets[0].Fields) > 0) {
 		result := make(map[string]map[string]string)
 		resolvedVaults := make(map[string]string)
@@ -890,7 +901,7 @@ func (h *Handler) HandleSecret(w http.ResponseWriter, r *http.Request) {
 				allFields, vault, actualName, err = h.opClient.FindSecretAcrossVaults(s.SecretName)
 				if err != nil {
 					h.log.Error("Failed to find secret", logger.F("error", err.Error(), "secret", s.SecretName))
-					h.writeError(w, http.StatusInternalServerError, "secret_fetch_failed", fmt.Sprintf("Failed to retrieve %s: %s", s.SecretName, err.Error()))
+					h.writeUpstreamOrError(w, err, http.StatusInternalServerError, "secret_fetch_failed", fmt.Sprintf("Failed to retrieve %s: %s", s.SecretName, err.Error()))
 					return
 				}
 			} else {
@@ -898,7 +909,7 @@ func (h *Handler) HandleSecret(w http.ResponseWriter, r *http.Request) {
 				allFields, err = h.opClient.GetSecret(vault, s.SecretName)
 				if err != nil {
 					h.log.Error("Failed to fetch secret", logger.F("error", err.Error(), "secret", s.SecretName, "vault", vault))
-					h.writeError(w, http.StatusInternalServerError, "secret_fetch_failed", fmt.Sprintf("Failed to retrieve %s: %s", s.SecretName, err.Error()))
+					h.writeUpstreamOrError(w, err, http.StatusInternalServerError, "secret_fetch_failed", fmt.Sprintf("Failed to retrieve %s: %s", s.SecretName, err.Error()))
 					return
 				}
 				actualName = s.SecretName
@@ -972,14 +983,14 @@ func (h *Handler) HandleSecret(w http.ResponseWriter, r *http.Request) {
 		secret, actualVault, actualSecret, err = h.opClient.FindSecretAcrossVaults(req.SecretName)
 		if err != nil {
 			h.log.Error("Failed to find secret across vaults", logger.F("error", err.Error(), "request_id", req.ID, "secret", req.SecretName))
-			h.writeError(w, http.StatusInternalServerError, "secret_fetch_failed", err.Error())
+			h.writeUpstreamOrError(w, err, http.StatusInternalServerError, "secret_fetch_failed", err.Error())
 			return
 		}
 	} else {
 		secret, err = h.opClient.GetSecret(req.Vault, req.SecretName)
 		if err != nil {
 			h.log.Error("Failed to fetch secret from 1Password", logger.F("error", err.Error(), "request_id", req.ID, "secret", req.SecretName, "vault", req.Vault))
-			h.writeError(w, http.StatusInternalServerError, "secret_fetch_failed", "Failed to retrieve secret from 1Password")
+			h.writeUpstreamOrError(w, err, http.StatusInternalServerError, "secret_fetch_failed", "Failed to retrieve secret from 1Password")
 			return
 		}
 		actualVault = req.Vault
@@ -1046,7 +1057,7 @@ func (h *Handler) executeWrites(w http.ResponseWriter, token string) {
 					h.writeError(w, http.StatusUnprocessableEntity, "validation", prefix+"1Password rejected the item: "+verr.Message)
 					return
 				}
-				h.writeError(w, http.StatusInternalServerError, "item_write_failed", prefix+"Failed to write item to 1Password")
+				h.writeUpstreamOrError(w, err, http.StatusInternalServerError, "item_write_failed", prefix+"Failed to write item to 1Password")
 				return
 			}
 			itemID, title = item.ID, item.Title
@@ -1628,10 +1639,23 @@ func (h *Handler) closeExpired(now time.Time) {
 	}
 }
 
-// HandleHealth handles GET /health
+// HandleHealth handles GET /health. It reports HTTP 200 when all configured
+// upstreams are reachable and HTTP 503 with component details when degraded.
 func (h *Handler) HandleHealth(w http.ResponseWriter, r *http.Request) {
-	w.WriteHeader(http.StatusOK)
-	w.Write([]byte("OK"))
+	w.Header().Set("Cache-Control", "no-store")
+	var status health.Status
+	if h.health != nil && r.URL.Query().Get("probe") == "1" {
+		ctx, cancel := context.WithTimeout(r.Context(), 4*time.Second)
+		defer cancel()
+		status = h.health.ProbeNow(ctx)
+	} else {
+		status = h.HealthStatus()
+	}
+	code := http.StatusOK
+	if status.Degraded {
+		code = http.StatusServiceUnavailable
+	}
+	h.writeJSON(w, code, status)
 }
 
 // HandleClientDownload handles GET /client/{os}/{arch} and legacy GET /client/{arch}
@@ -1693,6 +1717,9 @@ func (h *Handler) HandleSearch(w http.ResponseWriter, r *http.Request) {
 		h.writeError(w, http.StatusBadRequest, "missing_query", "query is required")
 		return
 	}
+	if h.fastFailIfConnectDegraded(w) {
+		return
+	}
 
 	limit := payload.Limit
 	if limit <= 0 {
@@ -1702,7 +1729,7 @@ func (h *Handler) HandleSearch(w http.ResponseWriter, r *http.Request) {
 	results, err := h.opClient.SearchSecrets(payload.Query, limit)
 	if err != nil {
 		h.log.Error("Search failed", logger.F("error", err.Error(), "query", payload.Query))
-		h.writeError(w, http.StatusInternalServerError, "search_failed", "Failed to search secrets")
+		h.writeUpstreamOrError(w, err, http.StatusInternalServerError, "search_failed", "Failed to search secrets")
 		return
 	}
 
@@ -1739,11 +1766,14 @@ func (h *Handler) HandleFields(w http.ResponseWriter, r *http.Request) {
 		h.writeError(w, http.StatusBadRequest, "missing_fields", "secret_name is required")
 		return
 	}
+	if h.fastFailIfConnectDegraded(w) {
+		return
+	}
 
 	meta, err := h.opClient.GetItemFields(payload.Vault, payload.SecretName)
 	if err != nil {
 		h.log.Error("Failed to get item fields", logger.F("error", err.Error(), "secret", payload.SecretName))
-		h.writeError(w, http.StatusInternalServerError, "fields_failed", err.Error())
+		h.writeUpstreamOrError(w, err, http.StatusInternalServerError, "fields_failed", err.Error())
 		return
 	}
 
