@@ -1,5 +1,19 @@
 # Changelog
 
+## v0.9.4 (2026-12-21)
+
+### Added
+- Upstream health monitor (`internal/health`) tracking 1Password Connect and Telegram via active probes (`HEALTH_PROBE_INTERVAL`, default `30s`) and passive call hooks. `GET /health` returns JSON with HTTP `200` when healthy and HTTP `503` when degraded; `?probe=1` forces an immediate bounded probe.
+- Degraded and recovery alerts through structured logs, Telegram (skipped when Telegram itself is down), PushWard `SendAudit`, and an optional `DEGRADED_ALERT_WEBHOOK_URL` webhook with cooldown rate limiting (`DEGRADED_ALERT_COOLDOWN`, default `15m`).
+- Host-side rate-limited watchdog script (`deploy/watchdog.sh`) and launchd template (`deploy/launchd/com.example.secret-gate-watchdog.plist.example`) supporting `--dry-run`, cooldown, and hourly restart caps.
+
+### Fixed
+- Upstream calls fail fast with `UPSTREAM_TIMEOUT` (default `15s`, `5s` dial/TLS, `10s` response header), close idle pooled connections after transport errors, and return HTTP `503` (`upstream_degraded`) inside a fast-fail cooldown (`DEGRADED_FAST_FAIL_COOLDOWN`, default `10s`) instead of hanging until client timeout.
+- Telegram long polling uses exponential backoff (`1s` to `30s`) and exposes `HealthCheck(ctx)` via `getMe` with token redaction.
+- The owner entry page shows a warning banner when Secret Gate is degraded, extends expiry by at least 30 minutes on submit so values are not lost, returns HTTP `202` confirming preservation, and updates Telegram/PushWard asynchronously so submits never block on `requestMu`.
+- The CLI client surfaces `upstream_degraded` messages with a recovery hint and uses a 20s default HTTP timeout.
+- Incident logs under `reports/incident-2026-12-20/` are gitignored.
+
 ## v0.9.3 (2026-12-04)
 
 ### Added
