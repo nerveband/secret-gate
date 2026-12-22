@@ -56,9 +56,11 @@ type Config struct {
 	// open, list, and close owner windows. It cannot read or decide approvals.
 	OpenerTokenSHA256 string
 	// ClientTokenSHA256 optionally protects /search, /fields, and /request
-	// with a Bearer token so unrelated local processes cannot enumerate items
-	// or spam approval cards. Empty leaves those endpoints open on the local
-	// bind for backward compatibility.
+	// with a Bearer (or X-Client-Token) credential so unrelated local
+	// processes cannot enumerate items or spam approval cards. /status/{token}
+	// and /secret/{token} remain 256-bit capability-token endpoints so
+	// watchers never forward the client token to server-supplied URLs.
+	// Empty leaves client endpoints open on the local bind.
 	ClientTokenSHA256 string
 
 	// Request settings
@@ -241,6 +243,20 @@ func (c *Config) Validate() error {
 			return fmt.Errorf("%s must be 64 hex characters (the SHA-256 of the token)", name)
 		}
 	}
+	if c.ClientTokenSHA256 != "" {
+		if c.ApproverTokenSHA256 != "" && c.ClientTokenSHA256 == c.ApproverTokenSHA256 {
+			return errors.New("SECRET_GATE_CLIENT_TOKEN_SHA256 must not match SECRET_GATE_APPROVER_TOKEN_SHA256")
+		}
+		if c.OpenerTokenSHA256 != "" && c.ClientTokenSHA256 == c.OpenerTokenSHA256 {
+			return errors.New("SECRET_GATE_CLIENT_TOKEN_SHA256 must not match SECRET_GATE_OPENER_TOKEN_SHA256")
+		}
+		if plain := strings.TrimSpace(c.ApproverToken); plain != "" {
+			sum := sha256.Sum256([]byte(plain))
+			if hex.EncodeToString(sum[:]) == c.ClientTokenSHA256 {
+				return errors.New("SECRET_GATE_CLIENT_TOKEN_SHA256 must not match SECRET_GATE_APPROVER_TOKEN")
+			}
+		}
+	}
 	if c.OwnerWindowDeny != "" {
 		if _, err := regexp.Compile("(?i)" + c.OwnerWindowDeny); err != nil {
 			return fmt.Errorf("invalid OWNER_WINDOW_DENY: %w", err)
@@ -270,7 +286,7 @@ func TokenMatches(token, plain, digest string) bool {
 			ok = true
 		}
 	}
-	if digest != "" {
+	if digest = strings.ToLower(strings.TrimSpace(digest)); digest != "" {
 		sum := sha256.Sum256([]byte(token))
 		if subtle.ConstantTimeCompare([]byte(hex.EncodeToString(sum[:])), []byte(digest)) == 1 {
 			ok = true

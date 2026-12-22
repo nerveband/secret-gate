@@ -224,8 +224,10 @@ func httpError(status int, body []byte) error {
 	var errResp errorResponse
 	if err := json.Unmarshal(body, &errResp); err == nil && errResp.Message != "" {
 		switch errResp.Error {
-		// Attachment refusals cannot succeed on retry as sent, so they are
-		// usage-class errors rather than network failures.
+		// Auth/attachment refusals cannot succeed on retry as sent, so they are
+		// usage/validation-class errors rather than transient network failures.
+		case "unauthorized":
+			return E(ErrValidation, errResp.Message, "set SECRET_GATE_CLIENT_TOKEN to match the server's SECRET_GATE_CLIENT_TOKEN_SHA256")
 		case string(ErrValidation), "attachment_unavailable", "attachment_too_large", "attachments_unavailable":
 			code = ErrValidation
 		case "upstream_degraded":
@@ -236,6 +238,9 @@ func httpError(status int, body []byte) error {
 			code = ErrWriteCapabilityUnknown
 		}
 		return E(code, errResp.Message, capabilityHint(code))
+	}
+	if status == http.StatusUnauthorized {
+		return E(ErrValidation, fmt.Sprintf("server returned status 401: %s", string(body)), "set SECRET_GATE_CLIENT_TOKEN to match the server's SECRET_GATE_CLIENT_TOKEN_SHA256")
 	}
 	return E(code, fmt.Sprintf("server returned status %d: %s", status, string(body)), "")
 }

@@ -4,6 +4,7 @@ import (
 	"context"
 	"fmt"
 	"os"
+	"sort"
 	"strings"
 	"time"
 
@@ -199,15 +200,22 @@ func (s *Service) GetOTP(secretName, vault, field string) (*OTPResult, error) {
 }
 
 
-// itemRedactor registers every field value of an item so no exact value
-// can survive into captured child output.
+// itemRedactor registers every non-attachment field value of an item in
+// deterministic key order so no exact or derived value survives into captured
+// child output. Attachments are handled explicitly by AttachmentExec.
 func itemRedactor(secretName string, values map[string]string) *Redactor {
 	r := NewRedactor()
 	protected := ProcessOnlyKeys(values)
-	for name, v := range values {
-		if models.IsReservedKey(name) {
+	keys := make([]string, 0, len(values))
+	for name := range values {
+		if models.IsReservedKey(name) || strings.HasPrefix(name, AttachmentPrefix) {
 			continue
 		}
+		keys = append(keys, name)
+	}
+	sort.Strings(keys)
+	for _, name := range keys {
+		v := values[name]
 		r.Add(v, secretName+"/"+name)
 		if protected[name] {
 			// Card numbers are often printed in groups of four.

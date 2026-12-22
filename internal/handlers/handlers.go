@@ -226,8 +226,8 @@ type ErrorResponse struct {
 const MaxBatchWrites = 10
 
 // checkClientAuth optionally requires SECRET_GATE_CLIENT_TOKEN_SHA256 on
-// client metadata/request endpoints. When unset, all local callers continue
-// working unchanged for backward compatibility.
+// client metadata/request endpoints. Accepts case-insensitive Bearer or
+// X-Client-Token. When unset, all local callers continue working unchanged.
 func (h *Handler) checkClientAuth(w http.ResponseWriter, r *http.Request) bool {
 	digest := ""
 	if h.config != nil {
@@ -236,14 +236,17 @@ func (h *Handler) checkClientAuth(w http.ResponseWriter, r *http.Request) bool {
 	if digest == "" {
 		return true
 	}
+	token := ""
 	auth := strings.TrimSpace(r.Header.Get("Authorization"))
-	token, ok := strings.CutPrefix(auth, "Bearer ")
-	if !ok {
-		token = ""
+	if len(auth) > 7 && strings.EqualFold(auth[:7], "bearer ") {
+		token = strings.TrimSpace(auth[7:])
+	} else {
+		token = strings.TrimSpace(r.Header.Get("X-Client-Token"))
 	}
 	if config.TokenMatches(token, "", digest) {
 		return true
 	}
+	w.Header().Set("WWW-Authenticate", `Bearer realm="secret-gate"`)
 	h.writeError(w, http.StatusUnauthorized, "unauthorized", "Valid Bearer SECRET_GATE_CLIENT_TOKEN is required")
 	return false
 }
@@ -1838,8 +1841,16 @@ func OpenAPISpec() string {
   "openapi": "3.0.3",
   "info": {
     "title": "Secret Gate API",
-    "description": "Human-in-the-loop gateway for approved reads and writes to 1Password items.",
+    "description": "Human-in-the-loop gateway for approved reads and writes to 1Password items. When SECRET_GATE_CLIENT_TOKEN_SHA256 is set, /search, /fields, and /request require Authorization: Bearer <token> or X-Client-Token (returning 401 otherwise); /status/{token} and /secret/{token} remain 256-bit capability-token endpoints.",
     "version": "0.5.2"
+  },
+  "components": {
+    "securitySchemes": {
+      "clientBearer": {
+        "type": "http",
+        "scheme": "bearer"
+      }
+    }
   },
   "servers": [
     {"url": "/", "description": "Relative to deployment URL"}

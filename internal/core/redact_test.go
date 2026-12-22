@@ -75,3 +75,38 @@ func TestRedactDerivedForms(t *testing.T) {
 		}
 	}
 }
+
+func TestRedactNoMarkerSelfCorruption(t *testing.T) {
+	r := NewRedactor()
+	r.Add("github", "github/username")
+	r.Add("super-secret-value", "github/password")
+	got := r.Redact("pw=super-secret-value user=github")
+	want := "pw=[REDACTED:github/password] user=[REDACTED:github/username]"
+	if got != want {
+		t.Fatalf("Redact() = %q, want %q", got, want)
+	}
+}
+
+func TestRedactJSONAndPathEscapeAndLargeCap(t *testing.T) {
+	r := NewRedactor()
+	pem := "line1\nline2\"quoted\\slash"
+	r.Add(pem, "ssh/key")
+	if got := r.Redact(strings.ReplaceAll(strings.ReplaceAll(strings.ReplaceAll(pem, `\`, `\\`), `"`, `\"`), "\n", `\n`)); got != "[REDACTED:ssh/key]" {
+		t.Fatalf("JSON-escaped form leaked: %q", got)
+	}
+	spaced := "pass with spaces"
+	r.Add(spaced, "item/pass")
+	if got := r.Redact(url.PathEscape(spaced)); got != "[REDACTED:item/pass]" {
+		t.Fatalf("PathEscape form leaked: %q", got)
+	}
+	// Large values (> maxDerivedRedactLen) stay exact-only (no huge allocations).
+	big := strings.Repeat("Z", maxDerivedRedactLen+100)
+	bigR := NewRedactor()
+	bigR.Add(big, "item/big")
+	if len(bigR.entries) != 1 {
+		t.Fatalf("expected exact-only entry for large secret, got %d entries", len(bigR.entries))
+	}
+	if got := bigR.Redact(big); got != "[REDACTED:item/big]" {
+		t.Fatalf("exact match failed for large value")
+	}
+}

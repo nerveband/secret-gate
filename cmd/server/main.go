@@ -4,6 +4,7 @@ import (
 	"context"
 	"errors"
 	"net/http"
+	"os"
 	"strings"
 	"time"
 
@@ -95,6 +96,12 @@ func main() {
 	openerToken := "disabled"
 	if cfg.OpenerTokenSHA256 != "" {
 		openerToken = "enabled"
+	}
+	clientAuth := "disabled"
+	if cfg.ClientTokenSHA256 != "" {
+		clientAuth = "enabled"
+	} else if strings.TrimSpace(os.Getenv("SECRET_GATE_CLIENT_TOKEN")) != "" {
+		log.Warn("SECRET_GATE_CLIENT_TOKEN is set on server without SECRET_GATE_CLIENT_TOKEN_SHA256; client auth remains disabled")
 	}
 	persistence := "in memory (set SETTINGS_PATH to keep /set changes across restarts)"
 	if settingsStore.Persistent() {
@@ -207,6 +214,7 @@ func main() {
 		"pushward", pushwardStatus,
 		"approver_api", approverAPI,
 		"opener_token", openerToken,
+		"client_auth", clientAuth,
 		"telegram_notifications", values.TelegramNotifications,
 		"owner_windows", values.OwnerWindows,
 		"owner_window_vaults", len(cfg.OwnerWindowVaults),

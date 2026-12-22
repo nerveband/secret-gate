@@ -104,9 +104,15 @@ func TestBuildChildEnvStripsAmbientCredentialsAndPreservesOverrides(t *testing.T
 		"PATH=/usr/bin:/bin",
 		"HOME=/home/tester",
 		"BUN_INSTALL=/home/tester/.bun",
+		"AWS_ACCESS_KEY_ID=AKIAEXAMPLEID",
+		"GOOGLE_APPLICATION_CREDENTIALS=/tmp/adc.json",
 		"UNRELATED_API_KEY=leak-me",
+		"STRIPE_SECRET_KEY=sk_test_leak",
+		"PGPASSWORD=pg-leak",
 		"GITHUB_TOKEN=ghp_leak",
 		"SECRET_GATE_CLIENT_TOKEN=client-leak",
+		"NESTED_TOKEN=nested-approved",
+		"SECRET_GATE_PASS_ENV=NESTED_TOKEN",
 		"OVERRIDE_TOKEN=old-value",
 	}
 	got := buildChildEnv(base, map[string]string{
@@ -118,17 +124,49 @@ func TestBuildChildEnvStripsAmbientCredentialsAndPreservesOverrides(t *testing.T
 		k, v, _ := strings.Cut(kv, "=")
 		envMap[k] = v
 	}
-	for _, keep := range []string{"PATH", "HOME", "BUN_INSTALL"} {
+	for _, keep := range []string{"PATH", "HOME", "BUN_INSTALL", "AWS_ACCESS_KEY_ID", "GOOGLE_APPLICATION_CREDENTIALS", "NESTED_TOKEN"} {
 		if _, ok := envMap[keep]; !ok {
 			t.Fatalf("expected %s to be preserved, got %v", keep, envMap)
 		}
 	}
-	for _, drop := range []string{"UNRELATED_API_KEY", "GITHUB_TOKEN", "SECRET_GATE_CLIENT_TOKEN"} {
+	for _, drop := range []string{"UNRELATED_API_KEY", "STRIPE_SECRET_KEY", "PGPASSWORD", "GITHUB_TOKEN", "SECRET_GATE_CLIENT_TOKEN"} {
 		if _, ok := envMap[drop]; ok {
 			t.Fatalf("expected ambient secret %s to be stripped, got %v", drop, envMap)
 		}
 	}
 	if envMap["OVERRIDE_TOKEN"] != "approved-value" || envMap["MY_API_KEY"] != "injected-value" {
 		t.Fatalf("overrides lost: %v", envMap)
+	}
+	if gotPass := envMap[passEnvVar]; !strings.Contains(gotPass, "MY_API_KEY") || !strings.Contains(gotPass, "OVERRIDE_TOKEN") || !strings.Contains(gotPass, "NESTED_TOKEN") {
+		t.Fatalf("expected propagated %s, got %q", passEnvVar, gotPass)
+	}
+}
+
+func TestExecRejectsInvalidEnvVarName(t *testing.T) {
+	_, err := ExecCommand(context.Background(), ExecSpec{
+		Argv: []string{"true"},
+		Env:  map[string]string{"BAD=NAME": "val"},
+	})
+	if CodeOf(err) != ErrValidation {
+		t.Fatalf("expected ErrValidation for '=' in env name, got %v", err)
+	}
+}
+
+func TestExecRedactsBeforeTruncating(t *testing.T) {
+	// Place a secret straddling the 1 MiB output truncation boundary.
+	prefix := strings.Repeat("a", maxOutputSize-8)
+	secret := "boundary-secret-123456"
+	r := NewRedactor()
+	r.Add(secret, "item/token")
+	res, err := ExecCommand(context.Background(), ExecSpec{
+		Argv:     []string{"cat"},
+		Stdin:    []byte(prefix + secret),
+		Redactor: r,
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if strings.Contains(res.Stdout, "boundary") {
+		t.Fatalf("secret prefix leaked across 1MB boundary")
 	}
 }

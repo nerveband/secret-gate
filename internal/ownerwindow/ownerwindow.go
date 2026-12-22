@@ -179,16 +179,44 @@ func passkeyReleased(it Item) bool {
 	return false
 }
 
+func normalizeSelectorName(s string) string {
+	s = strings.ToLower(strings.TrimSpace(s))
+	repl := strings.NewReplacer(" ", "", "-", "", "_", "")
+	return repl.Replace(s)
+}
+
+func isAllowedLegacyCardField(field string) bool {
+	switch normalizeSelectorName(field) {
+	case "expiry", "expirydate", "expiration", "expirationdate", "exp", "expires", "validfrom", "type", "cardtype":
+		return true
+	}
+	return false
+}
+
+func legacyCardFieldsAllowed(fields []string) bool {
+	if len(fields) == 0 {
+		return false
+	}
+	for _, f := range fields {
+		if !isAllowedLegacyCardField(f) {
+			return false
+		}
+	}
+	return true
+}
+
 // CheckLegacy applies the exclusions that hold for every read window,
 // including the older tap-opened one: Secret Gate credentials, non-card
-// sensitive personal/financial categories (card number/CVV/PIN are already
-// gated by req.Sensitive while expiry-only stays readable), passkeys, and
-// attachments. It returns the reason when an item is excluded.
+// sensitive personal/financial categories, card fields other than explicit
+// expiry/type selectors, passkeys, and attachments. It returns the reason
+// when an item is excluded.
 func (p Policy) CheckLegacy(it Item) (bool, string) {
-	cat := strings.ToUpper(it.Category)
+	cat := strings.ToUpper(strings.TrimSpace(it.Category))
 	switch {
 	case p.controlPlane(it.Title):
 		return false, ReasonControlPlane
+	case cat == "CREDIT_CARD" && !legacyCardFieldsAllowed(it.Fields):
+		return false, ReasonCategory
 	case deniedCategories[cat] && cat != "CREDIT_CARD":
 		return false, ReasonCategory
 	case passkeyReleased(it):
@@ -207,7 +235,7 @@ func (p Policy) CheckWrite(it Item, vaults []string) (bool, string) {
 	if ok, reason := p.CheckLegacy(it); !ok {
 		return false, reason
 	}
-	if deniedCategories[strings.ToUpper(it.Category)] {
+	if deniedCategories[strings.ToUpper(strings.TrimSpace(it.Category))] {
 		return false, ReasonCategory
 	}
 	for _, v := range vaults {
@@ -223,7 +251,7 @@ func (p Policy) Check(it Item, vaults []string) (bool, string) {
 	if ok, reason := p.CheckLegacy(it); !ok {
 		return false, reason
 	}
-	if deniedCategories[strings.ToUpper(it.Category)] {
+	if deniedCategories[strings.ToUpper(strings.TrimSpace(it.Category))] {
 		return false, ReasonCategory
 	}
 	inVault := false

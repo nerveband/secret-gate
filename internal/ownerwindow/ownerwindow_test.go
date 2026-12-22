@@ -116,8 +116,16 @@ func TestLegacyCheckKeepsGateCredentialsPasskeysAndFilesOut(t *testing.T) {
 	card := item("Travel Card")
 	card.Tags = nil
 	card.Category = "CREDIT_CARD"
+	card.Fields = []string{"expiry"}
 	if ok, _ := p.CheckLegacy(card); !ok {
-		t.Fatal("credit card expiry-only contract must stay allowed on legacy check (process-only fields are gated by req.Sensitive)")
+		t.Fatal("credit card expiry-only contract must stay allowed on legacy check")
+	}
+	for _, blocked := range [][]string{nil, {"cardholder"}, {"billing_address"}, {"zip"}, {"notes"}, {"expiry", "cardholder"}} {
+		c := card
+		c.Fields = blocked
+		if ok, reason := p.CheckLegacy(c); ok || reason != ReasonCategory {
+			t.Fatalf("credit card fields %v reachable through legacy window: %v %q", blocked, ok, reason)
+		}
 	}
 	bank := item("Checking")
 	bank.Tags = nil

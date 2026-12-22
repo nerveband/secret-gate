@@ -148,6 +148,7 @@ At least one approval channel is required: Telegram (both variables), PushWard, 
 | `TIMEZONE` | No | `America/Los_Angeles` | Zone that times in Telegram, PushWard, and the entry page are shown in. IANA name or alias (`pst`, `est`, `utc`). Changed at runtime with `/settings` or `/set timezone` |
 | `OWNER_WINDOW_VAULTS` | No | unset | Vaults an owner window may cover. Empty disables owner windows. Also `OWNER_WINDOW_ENABLED`, `_TAG`, `_DENY`, `_TTL`, `_MAX`, `_MAX_REQUESTS`, `_MAX_ITEMS`, `_DAILY_MAX`: see [docs/owner-window.md](docs/owner-window.md) |
 | `SECRET_GATE_OPENER_TOKEN_SHA256` | No | unset | SHA-256 of a token that may only open, list, and close owner windows through the Approver API |
+| `SECRET_GATE_CLIENT_TOKEN_SHA256` | No | unset | Optional SHA-256 of a client bearer token (`SECRET_GATE_CLIENT_TOKEN`) required on `/search`, `/fields`, and `/request` |
 | `SETTINGS_PATH` | No | `/app/state/settings.json` in the image | Where `/set` changes are saved |
 | `AUDIT_LOG_PATH` | No | unset | Append-only JSON-lines audit file for owner windows and settings |
 

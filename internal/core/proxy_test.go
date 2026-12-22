@@ -292,3 +292,32 @@ func TestSubmitWritePayloadShapes(t *testing.T) {
 		t.Fatalf("batch payload = %v", got[1])
 	}
 }
+
+func TestProxyClientAuthHeaderAnd401Classification(t *testing.T) {
+	var seenAuth string
+	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		seenAuth = r.Header.Get("Authorization")
+		if seenAuth != "Bearer valid-tok" {
+			w.WriteHeader(http.StatusUnauthorized)
+			_ = json.NewEncoder(w).Encode(map[string]string{"error": "unauthorized", "message": "Valid Bearer SECRET_GATE_CLIENT_TOKEN is required"})
+			return
+		}
+		_ = json.NewEncoder(w).Encode(map[string]any{"results": []any{}, "query": "x"})
+	}))
+	defer server.Close()
+	pc := NewHTTPProxyClient(server.URL, nil, 0)
+
+	t.Setenv("SECRET_GATE_CLIENT_TOKEN", "")
+	_, err := pc.Search("x", 5)
+	if CodeOf(err) != ErrValidation {
+		t.Fatalf("401 should map to ErrValidation (non-retryable), got %v (%v)", CodeOf(err), err)
+	}
+
+	t.Setenv("SECRET_GATE_CLIENT_TOKEN", "valid-tok")
+	if _, err := pc.Search("x", 5); err != nil {
+		t.Fatalf("expected valid client token to succeed, got %v", err)
+	}
+	if seenAuth != "Bearer valid-tok" {
+		t.Fatalf("expected Authorization header, got %q", seenAuth)
+	}
+}

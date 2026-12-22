@@ -62,8 +62,11 @@ func (s *Service) AttachmentExec(ctx context.Context, req AttachmentExecRequest)
 	}
 	redactor := itemRedactor(req.SecretName, values)
 	if utf8.Valid(content) {
-		redactor.Add(string(content), req.SecretName+"/"+key)
-		redactor.Add(strings.TrimSpace(string(content)), req.SecretName+"/"+key)
+		raw := string(content)
+		redactor.Add(raw, req.SecretName+"/"+key)
+		if trimmed := strings.TrimSpace(raw); trimmed != raw {
+			redactor.Add(trimmed, req.SecretName+"/"+key)
+		}
 	}
 	spec := ExecSpec{
 		Argv:         req.Argv,
