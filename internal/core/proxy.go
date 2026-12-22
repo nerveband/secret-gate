@@ -175,7 +175,15 @@ func (p *httpProxyClient) postJSON(path string, payload any, wantStatus int) ([]
 	if err != nil {
 		return nil, E(ErrInternal, "marshaling request: "+err.Error(), "")
 	}
-	resp, err := p.httpClient.Post(p.serverURL+path, "application/json", bytes.NewReader(body))
+	req, err := http.NewRequest(http.MethodPost, p.serverURL+path, bytes.NewReader(body))
+	if err != nil {
+		return nil, E(ErrInternal, "building request: "+err.Error(), "")
+	}
+	req.Header.Set("Content-Type", "application/json")
+	if tok := strings.TrimSpace(os.Getenv("SECRET_GATE_CLIENT_TOKEN")); tok != "" {
+		req.Header.Set("Authorization", "Bearer "+tok)
+	}
+	resp, err := p.httpClient.Do(req)
 	if err != nil {
 		return nil, E(ErrNetwork, "request to "+path+" failed: "+err.Error(),
 			"check that the secret-gate server is reachable")

@@ -98,3 +98,37 @@ func TestExecWorkingDir(t *testing.T) {
 		t.Fatalf("pwd = %q, want %q", res.Stdout, dir)
 	}
 }
+
+func TestBuildChildEnvStripsAmbientCredentialsAndPreservesOverrides(t *testing.T) {
+	base := []string{
+		"PATH=/usr/bin:/bin",
+		"HOME=/home/tester",
+		"BUN_INSTALL=/home/tester/.bun",
+		"UNRELATED_API_KEY=leak-me",
+		"GITHUB_TOKEN=ghp_leak",
+		"SECRET_GATE_CLIENT_TOKEN=client-leak",
+		"OVERRIDE_TOKEN=old-value",
+	}
+	got := buildChildEnv(base, map[string]string{
+		"OVERRIDE_TOKEN": "approved-value",
+		"MY_API_KEY":     "injected-value",
+	})
+	envMap := map[string]string{}
+	for _, kv := range got {
+		k, v, _ := strings.Cut(kv, "=")
+		envMap[k] = v
+	}
+	for _, keep := range []string{"PATH", "HOME", "BUN_INSTALL"} {
+		if _, ok := envMap[keep]; !ok {
+			t.Fatalf("expected %s to be preserved, got %v", keep, envMap)
+		}
+	}
+	for _, drop := range []string{"UNRELATED_API_KEY", "GITHUB_TOKEN", "SECRET_GATE_CLIENT_TOKEN"} {
+		if _, ok := envMap[drop]; ok {
+			t.Fatalf("expected ambient secret %s to be stripped, got %v", drop, envMap)
+		}
+	}
+	if envMap["OVERRIDE_TOKEN"] != "approved-value" || envMap["MY_API_KEY"] != "injected-value" {
+		t.Fatalf("overrides lost: %v", envMap)
+	}
+}

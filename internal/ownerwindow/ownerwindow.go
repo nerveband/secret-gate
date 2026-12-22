@@ -180,12 +180,17 @@ func passkeyReleased(it Item) bool {
 }
 
 // CheckLegacy applies the exclusions that hold for every read window,
-// including the older tap-opened one: Secret Gate credentials, passkeys, and
+// including the older tap-opened one: Secret Gate credentials, non-card
+// sensitive personal/financial categories (card number/CVV/PIN are already
+// gated by req.Sensitive while expiry-only stays readable), passkeys, and
 // attachments. It returns the reason when an item is excluded.
 func (p Policy) CheckLegacy(it Item) (bool, string) {
+	cat := strings.ToUpper(it.Category)
 	switch {
 	case p.controlPlane(it.Title):
 		return false, ReasonControlPlane
+	case deniedCategories[cat] && cat != "CREDIT_CARD":
+		return false, ReasonCategory
 	case passkeyReleased(it):
 		return false, ReasonPasskey
 	case it.Attachments:

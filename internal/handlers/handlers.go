@@ -225,10 +225,36 @@ type ErrorResponse struct {
 // Telegram message stays reviewable.
 const MaxBatchWrites = 10
 
+// checkClientAuth optionally requires SECRET_GATE_CLIENT_TOKEN_SHA256 on
+// client metadata/request endpoints. When unset, all local callers continue
+// working unchanged for backward compatibility.
+func (h *Handler) checkClientAuth(w http.ResponseWriter, r *http.Request) bool {
+	digest := ""
+	if h.config != nil {
+		digest = h.config.ClientTokenSHA256
+	}
+	if digest == "" {
+		return true
+	}
+	auth := strings.TrimSpace(r.Header.Get("Authorization"))
+	token, ok := strings.CutPrefix(auth, "Bearer ")
+	if !ok {
+		token = ""
+	}
+	if config.TokenMatches(token, "", digest) {
+		return true
+	}
+	h.writeError(w, http.StatusUnauthorized, "unauthorized", "Valid Bearer SECRET_GATE_CLIENT_TOKEN is required")
+	return false
+}
+
 // HandleRequest handles POST /request
 func (h *Handler) HandleRequest(w http.ResponseWriter, r *http.Request) {
 	if r.Method != http.MethodPost {
 		h.writeError(w, http.StatusMethodNotAllowed, "method_not_allowed", "Only POST is allowed")
+		return
+	}
+	if !h.checkClientAuth(w, r) {
 		return
 	}
 	h.requestMu.Lock()
@@ -1706,6 +1732,9 @@ func (h *Handler) HandleSearch(w http.ResponseWriter, r *http.Request) {
 		h.writeError(w, http.StatusMethodNotAllowed, "method_not_allowed", "Only POST is allowed")
 		return
 	}
+	if !h.checkClientAuth(w, r) {
+		return
+	}
 
 	var payload SearchPayload
 	if err := json.NewDecoder(r.Body).Decode(&payload); err != nil {
@@ -1753,6 +1782,9 @@ func (h *Handler) HandleSearch(w http.ResponseWriter, r *http.Request) {
 func (h *Handler) HandleFields(w http.ResponseWriter, r *http.Request) {
 	if r.Method != http.MethodPost {
 		h.writeError(w, http.StatusMethodNotAllowed, "method_not_allowed", "Only POST is allowed")
+		return
+	}
+	if !h.checkClientAuth(w, r) {
 		return
 	}
 

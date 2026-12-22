@@ -6,6 +6,7 @@ import (
 	"fmt"
 	"os"
 	"os/exec"
+	"strings"
 	"time"
 )
 
@@ -14,6 +15,55 @@ const (
 	DefaultExecTimeout = 30 * time.Second
 	maxOutputSize      = 1 << 20 // 1MB per stream
 )
+
+// isAmbientCredentialEnv reports whether an inherited environment variable
+// looks like a credential that should not leak into child processes unless
+// explicitly injected through spec.Env.
+func isAmbientCredentialEnv(name string) bool {
+	upper := strings.ToUpper(name)
+	switch upper {
+	case "API_KEY", "AUTH_TOKEN", "ACCESS_TOKEN", "REFRESH_TOKEN",
+		"SECRET_KEY", "CLIENT_SECRET", "PRIVATE_KEY",
+		"AWS_ACCESS_KEY_ID", "AWS_SECRET_ACCESS_KEY", "AWS_SESSION_TOKEN",
+		"GH_TOKEN", "GITHUB_TOKEN", "OP_CONNECT_TOKEN", "OP_SERVICE_ACCOUNT_TOKEN",
+		"SECRET_GATE_CLIENT_TOKEN", "SECRET_GATE_APPROVER_TOKEN",
+		"PUSHWARD_API_KEY", "PUSHWARD_API_TOKEN", "PUSHWARD_E2E_KEY",
+		"TELEGRAM_BOT_TOKEN":
+		return true
+	}
+	for _, suffix := range []string{
+		"_API_KEY", "_TOKEN", "_SECRET", "_PASSWORD",
+		"_CREDENTIAL", "_CREDENTIALS", "_PRIVATE_KEY",
+	} {
+		if strings.HasSuffix(upper, suffix) {
+			return true
+		}
+	}
+	return false
+}
+
+// buildChildEnv inherits non-credential variables from os.Environ(), drops
+// unrelated ambient credential-like variables, and layers spec.Env on top.
+func buildChildEnv(base []string, overrides map[string]string) []string {
+	env := make([]string, 0, len(base)+len(overrides))
+	for _, kv := range base {
+		name, _, ok := strings.Cut(kv, "=")
+		if !ok {
+			continue
+		}
+		if _, overridden := overrides[name]; overridden {
+			continue
+		}
+		if isAmbientCredentialEnv(name) {
+			continue
+		}
+		env = append(env, kv)
+	}
+	for k, v := range overrides {
+		env = append(env, fmt.Sprintf("%s=%s", k, v))
+	}
+	return env
+}
 
 // ExecSpec describes a child process to run with secret material injected
 // via environment variables. Exactly one of Argv or ShellCommand must be
@@ -63,11 +113,9 @@ func ExecCommand(ctx context.Context, spec ExecSpec) (*ExecResult, error) {
 		cmd = exec.CommandContext(ctx, spec.Argv[0], spec.Argv[1:]...)
 	}
 
-	// Inherit current environment, then layer secret env vars on top.
-	cmd.Env = os.Environ()
-	for k, v := range spec.Env {
-		cmd.Env = append(cmd.Env, fmt.Sprintf("%s=%s", k, v))
-	}
+	// Inherit non-credential env vars, drop unrelated ambient secrets,
+	// then layer explicit spec.Env values on top.
+	cmd.Env = buildChildEnv(os.Environ(), spec.Env)
 	if spec.WorkingDir != "" {
 		cmd.Dir = spec.WorkingDir
 	}

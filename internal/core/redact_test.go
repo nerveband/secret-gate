@@ -1,6 +1,12 @@
 package core
 
-import "testing"
+import (
+	"encoding/base64"
+	"encoding/hex"
+	"net/url"
+	"strings"
+	"testing"
+)
 
 func TestRedactExactMatch(t *testing.T) {
 	r := NewRedactor()
@@ -46,5 +52,26 @@ func TestRedactMultilineValue(t *testing.T) {
 func TestRedactNoEntriesPassthrough(t *testing.T) {
 	if got := NewRedactor().Redact("hello"); got != "hello" {
 		t.Fatalf("Redact() = %q, want hello", got)
+	}
+}
+
+func TestRedactDerivedForms(t *testing.T) {
+	secret := "fake-key/with+chars=1234"
+	r := NewRedactor()
+	r.Add(secret, "prod-api/credential")
+	forms := map[string]string{
+		"base64":    base64.StdEncoding.EncodeToString([]byte(secret)),
+		"rawbase64": base64.RawStdEncoding.EncodeToString([]byte(secret)),
+		"urlbase64": base64.URLEncoding.EncodeToString([]byte(secret)),
+		"hex":       hex.EncodeToString([]byte(secret)),
+		"HEX":       strings.ToUpper(hex.EncodeToString([]byte(secret))),
+		"urlencoded": url.QueryEscape(secret),
+		"reversed":  reverseString(secret),
+	}
+	for name, val := range forms {
+		got := r.Redact("out=" + val)
+		if got != "out=[REDACTED:prod-api/credential]" {
+			t.Fatalf("%s leaked or not redacted: got %q", name, got)
+		}
 	}
 }

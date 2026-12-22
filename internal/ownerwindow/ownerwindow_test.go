@@ -113,6 +113,24 @@ func TestLegacyCheckKeepsGateCredentialsPasskeysAndFilesOut(t *testing.T) {
 	if ok, reason := p.CheckLegacy(gate); ok || reason != ReasonControlPlane {
 		t.Fatalf("gate credential reachable through the older window: %v %q", ok, reason)
 	}
+	card := item("Travel Card")
+	card.Tags = nil
+	card.Category = "CREDIT_CARD"
+	if ok, _ := p.CheckLegacy(card); !ok {
+		t.Fatal("credit card expiry-only contract must stay allowed on legacy check (process-only fields are gated by req.Sensitive)")
+	}
+	bank := item("Checking")
+	bank.Tags = nil
+	bank.Category = "BANK_ACCOUNT"
+	if ok, reason := p.CheckLegacy(bank); ok || reason != ReasonCategory {
+		t.Fatalf("bank account reachable through the older window: %v %q", ok, reason)
+	}
+	passport := item("Passport")
+	passport.Tags = nil
+	passport.Category = "PASSPORT"
+	if ok, reason := p.CheckLegacy(passport); ok || reason != ReasonCategory {
+		t.Fatalf("passport reachable through the older window: %v %q", ok, reason)
+	}
 }
 
 type clock struct{ now time.Time }

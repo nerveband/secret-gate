@@ -55,6 +55,11 @@ type Config struct {
 	// OpenerTokenSHA256 is the hex SHA-256 digest of a token that may only
 	// open, list, and close owner windows. It cannot read or decide approvals.
 	OpenerTokenSHA256 string
+	// ClientTokenSHA256 optionally protects /search, /fields, and /request
+	// with a Bearer token so unrelated local processes cannot enumerate items
+	// or spam approval cards. Empty leaves those endpoints open on the local
+	// bind for backward compatibility.
+	ClientTokenSHA256 string
 
 	// Request settings
 	RequestTTL      time.Duration
@@ -128,6 +133,7 @@ func Load() (*Config, error) {
 		ApproverToken:         firstEnv(readSecretOrEnv("secret_gate_approver_token", "SECRET_GATE_APPROVER_TOKEN"), readSecretOrEnv("approver_token", "APPROVER_TOKEN")),
 		ApproverTokenSHA256:   strings.ToLower(strings.TrimSpace(readSecretOrEnv("secret_gate_approver_token_sha256", "SECRET_GATE_APPROVER_TOKEN_SHA256"))),
 		OpenerTokenSHA256:     strings.ToLower(strings.TrimSpace(readSecretOrEnv("secret_gate_opener_token_sha256", "SECRET_GATE_OPENER_TOKEN_SHA256"))),
+		ClientTokenSHA256:     strings.ToLower(strings.TrimSpace(readSecretOrEnv("secret_gate_client_token_sha256", "SECRET_GATE_CLIENT_TOKEN_SHA256"))),
 		WebhookBaseURL:        os.Getenv("WEBHOOK_BASE_URL"),
 		RequestTTL:            getDurationDefault("REQUEST_TTL", 15*time.Minute),
 		CleanupInterval:       getDurationDefault("CLEANUP_INTERVAL", 5*time.Minute),
@@ -229,6 +235,7 @@ func (c *Config) Validate() error {
 	for name, digest := range map[string]string{
 		"SECRET_GATE_APPROVER_TOKEN_SHA256": c.ApproverTokenSHA256,
 		"SECRET_GATE_OPENER_TOKEN_SHA256":   c.OpenerTokenSHA256,
+		"SECRET_GATE_CLIENT_TOKEN_SHA256":   c.ClientTokenSHA256,
 	} {
 		if digest != "" && !validDigest(digest) {
 			return fmt.Errorf("%s must be 64 hex characters (the SHA-256 of the token)", name)
