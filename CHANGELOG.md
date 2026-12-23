@@ -1,5 +1,17 @@
 # Changelog
 
+## v0.9.5 (2026-12-22)
+
+### Added
+- Optional client bearer authentication (`SECRET_GATE_CLIENT_TOKEN_SHA256`) on `/search`, `/fields`, and `/request` with case-insensitive `Bearer` and `X-Client-Token` support, `WWW-Authenticate` challenge, Compose forwarding, startup status logging (with warning if plain `SECRET_GATE_CLIENT_TOKEN` is set without a digest), and token-reuse rejection in `Validate()`. HTTP `401` maps to non-retryable `ErrValidation`. `/status/{token}` and `/secret/{token}` remain 256-bit capability-token endpoints.
+- Comparative security report (`reports/2026-12-21-lend-vs-secret-gate.md`).
+
+### Changed
+- `BuildChildEnv` strips unrelated ambient credential-like environment variables (`*_API_KEY`, `*_SECRET_KEY`, `*_TOKEN`, `*_SECRET`, `*_PASSWORD`, `PGPASSWORD`, `MYSQL_PWD`, `SSHPASS`, `OP_SESSION_*`, `SECRET_GATE_CLIENT_TOKEN`, etc.) across `exec`, daemon activation hooks (`paseo` and `cmd:`), and `ssh-add`, while preserving `AWS_ACCESS_KEY_ID`, `GOOGLE_APPLICATION_CREDENTIALS`, non-secret runtime vars, and nested `exec` overrides via `SECRET_GATE_PASS_ENV`.
+- `core.Redactor` now deduplicates across `Add` calls, caps derived encodings at `4096` bytes, skips `file:*` base64 blobs in `itemRedactor`, performs single-pass longest-first redaction (fixing nested marker corruption), and covers `base64` (std/raw/URL + 64/76-char wrapped), `hex`, `url.QueryEscape`, `url.PathEscape` (`%20`), JSON-escaped strings, trimmed-newline, and reversed variants.
+- `ExecCommand` validates env var names, captures with a `16 MiB` bounded buffer, and redacts **before** truncating to `1 MiB`.
+- Legacy tap-opened read windows exclude non-card sensitive categories (`BANK_ACCOUNT`, `IDENTITY`, `PASSPORT`, `DRIVER_LICENSE`, `SOCIAL_SECURITY_NUMBER`, `MEDICAL_RECORD`) and restrict `CREDIT_CARD` access to explicit expiry/type selectors only.
+
 ## v0.9.4 (2026-12-21)
 
 ### Added

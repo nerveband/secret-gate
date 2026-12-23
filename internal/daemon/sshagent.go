@@ -76,7 +76,7 @@ func AddToSSHAgent(keyValue string, ttl time.Duration) error {
 	}
 
 	cmd := exec.Command("ssh-add", "-t", fmt.Sprintf("%d", ttlSeconds), tmpPath)
-	cmd.Env = os.Environ()
+	cmd.Env = BuildChildEnv(os.Environ(), nil)
 	if output, err := cmd.CombinedOutput(); err != nil {
 		return fmt.Errorf("ssh-add failed: %w: %s", err, string(output))
 	}

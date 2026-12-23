@@ -59,7 +59,7 @@ func activatePaseo(spec *ActivationSpec, token, secretName, status, approver str
 	defer cancel()
 
 	cmd := exec.CommandContext(ctx, paseoBin, "send", spec.PaseoAgentID, message)
-	cmd.Env = os.Environ()
+	cmd.Env = BuildChildEnv(os.Environ(), nil)
 	return cmd.Run()
 }
 
@@ -72,12 +72,12 @@ func activateCommand(spec *ActivationSpec, token, secretName, status, approver s
 	defer cancel()
 
 	cmd := exec.CommandContext(ctx, spec.Argv[0], spec.Argv[1:]...)
-	cmd.Env = append(os.Environ(),
-		"SECRET_GATE_TOKEN="+token,
-		"SECRET_GATE_SECRET_NAME="+secretName,
-		"SECRET_GATE_STATUS="+status,
-		"SECRET_GATE_APPROVER="+approver,
-	)
+	cmd.Env = BuildChildEnv(os.Environ(), map[string]string{
+		"SECRET_GATE_TOKEN":       token,
+		"SECRET_GATE_SECRET_NAME": secretName,
+		"SECRET_GATE_STATUS":      status,
+		"SECRET_GATE_APPROVER":    approver,
+	})
 	return cmd.Run()
 }
 
